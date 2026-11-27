@@ -1,0 +1,521 @@
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::api::Song;
+use crate::app::{App, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen};
+use crate::lyrics::Lyrics;
+
+const ACCENT: Color = Color::Rgb(94, 234, 212);
+const DIRTY: Color = Color::Rgb(239, 68, 68);
+const CLEAN: Color = Color::Rgb(74, 222, 128);
+const OWNED: Color = Color::Rgb(96, 165, 250);
+const MUTED: Color = Color::Rgb(115, 115, 130);
+const FAINT: Color = Color::Rgb(70, 70, 82);
+const TRACK: Color = Color::Rgb(38, 38, 46);
+const SELECTED: Color = Color::Rgb(30, 41, 59);
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    match app.screen {
+        Screen::Setup => draw_setup(frame, app),
+        Screen::Search => draw_search(frame, app),
+        Screen::Player => draw_player(frame, app),
+    }
+}
+
+fn panel(title: &str) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(FAINT))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()))
+}
+
+fn badge(text: &str, color: Color) -> Span<'static> {
+    Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold())
+}
+
+/// Both ratings take the same width so the titles after them line up.
+fn rating_badge(song: &Song) -> Span<'static> {
+    let style = |color: Color| Style::new().fg(Color::Black).bg(color).bold();
+    if song.explicit {
+        Span::styled(" EXPLICIT ", style(DIRTY))
+    } else {
+        Span::styled("  CLEAN   ", style(CLEAN))
+    }
+}
+
+/// A progress bar whose label switches to dark text over the filled part.
+fn progress_bar(width: u16, ratio: f64, label: &str) -> Line<'static> {
+    let width = width as usize;
+    let filled = ((ratio.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+    let label: Vec<char> = label.chars().collect();
+    let start = width.saturating_sub(label.len()) / 2;
+    let on_fill = Style::new().fg(Color::Rgb(15, 23, 42)).bg(ACCENT).bold();
+    let on_track = Style::new().fg(Color::White).bg(TRACK).bold();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_filled = true;
+    for x in 0..width {
+        let is_filled = x < filled;
+        if is_filled != run_filled && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), if run_filled { on_fill } else { on_track }));
+        }
+        run_filled = is_filled;
+        run.push(x.checked_sub(start).and_then(|i| label.get(i)).copied().unwrap_or(' '));
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_filled { on_fill } else { on_track }));
+    }
+    Line::from(spans)
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+fn progress_text(done: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => format!("{} / {} ({:.0}%)", mb(done), mb(total), done as f64 * 100.0 / total as f64),
+        _ => mb(done),
+    }
+}
+
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn save_line(state: &Save) -> Line<'static> {
+    match state {
+        Save::ConfirmExplicit => Line::from(vec![
+            badge("EXPLICIT", DIRTY),
+            Span::styled(" This is the dirty version. Press D again to download it anyway.", Style::new().fg(DIRTY).bold()),
+        ]),
+        Save::Checking => Line::from(Span::styled("Checking your library…", Style::new().fg(MUTED))),
+        Save::Downloading { done, total } => Line::from(Span::styled(format!("Downloading {}", progress_text(*done, *total)), Style::new().fg(ACCENT))),
+        Save::Converting => Line::from(Span::styled("Saving as MP3 and running Featfix…", Style::new().fg(ACCENT))),
+        Save::Saved(path) => Line::from(vec![
+            Span::styled("✓ Saved ", Style::new().fg(CLEAN).bold()),
+            Span::raw(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
+        ]),
+        Save::Exists(path) => Line::from(vec![
+            Span::styled("Already in your library: ", Style::new().fg(OWNED).bold()),
+            Span::raw(path.display().to_string()),
+        ]),
+        Save::Failed(e) => Line::from(Span::styled(format!("✗ Download failed: {e}"), Style::new().fg(DIRTY))),
+    }
+}
+
+fn draw_search(frame: &mut Frame, app: &App) {
+    let [header, input, results, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Min(5),
+        Constraint::Length(3),
+    ])
+    .areas(frame.area());
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("♫ Music Fetcher Upbeat", Style::new().fg(ACCENT).bold()),
+            Span::styled(format!("   saves to {}", app.config.downloads().display()), Style::new().fg(MUTED)),
+        ])),
+        header.inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 }),
+    );
+
+    let cursor = if app.searching { " searching…" } else { "▏" };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", Style::new().fg(ACCENT).bold()),
+            Span::raw(app.query.clone()),
+            Span::styled(cursor, Style::new().fg(ACCENT)),
+        ]))
+        .block(panel("Search")),
+        input,
+    );
+
+    let items: Vec<ListItem> = app
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, song)| {
+            let mut first = vec![
+                Span::styled(format!(" {} ", i + 1), Style::new().fg(MUTED)),
+                rating_badge(song),
+                Span::raw(" "),
+                Span::styled(song.title.clone(), Style::new().bold()),
+            ];
+            if app.in_library(song).is_some() {
+                first.push(Span::raw("  "));
+                first.push(badge("IN LIBRARY", OWNED));
+            }
+            let second = vec![Span::raw("     "), Span::styled(song.artist_line(), Style::new().fg(MUTED))];
+            let item = ListItem::new(vec![Line::from(first), Line::from(second), Line::raw("")]);
+            // The row colour goes on the item, not the list highlight: a highlight
+            // style is painted over every cell, badges included.
+            if i == app.selected { item.style(Style::new().bg(SELECTED)) } else { item }
+        })
+        .collect();
+    let title = if app.results.is_empty() { "Results".to_string() } else { format!("Top {} results", app.results.len().min(RESULT_COUNT)) };
+    let list = List::new(items).block(panel(&title)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected((!app.results.is_empty()).then_some(app.selected));
+    frame.render_stateful_widget(list, results, &mut state);
+
+    let mut lines = Vec::new();
+    if let Some(notice) = &app.notice {
+        lines.push(Line::from(Span::styled(notice.clone(), Style::new().fg(DIRTY))));
+    } else if let Some(info) = &app.info {
+        lines.push(Line::from(Span::styled(info.clone(), Style::new().fg(CLEAN))));
+    }
+    let active: Vec<String> = app
+        .saves
+        .values()
+        .filter_map(|(title, state)| match state {
+            Save::Downloading { done, total } => Some(format!("{title}: {}", progress_text(*done, *total))),
+            Save::Checking | Save::Converting => Some(format!("{title}: saving…")),
+            Save::Saved(_) => Some(format!("{title}: saved ✓")),
+            Save::Failed(_) => Some(format!("{title}: failed ✗")),
+            _ => None,
+        })
+        .collect();
+    if !active.is_empty() {
+        lines.push(Line::from(Span::styled(active.join("   "), Style::new().fg(ACCENT))));
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter search / play  ·  ↑↓ select  ·  1-5 play  ·  Esc clear  ·  F2 settings  ·  Ctrl+C quit",
+        Style::new().fg(MUTED),
+    )));
+    let start = lines.len().saturating_sub(3);
+    frame.render_widget(Paragraph::new(lines.split_off(start)).alignment(Alignment::Center), footer);
+}
+
+/// Where the setup screen puts its clickable parts; drawing and mouse
+/// handling both use it, so a click always lands on what is shown.
+pub struct SetupLayout {
+    pub panel: Rect,
+    pub arl: Rect,
+    pub reveal: Rect,
+    pub arl_hint: Rect,
+    pub library: Rect,
+    pub library_hint: Rect,
+    pub save: Rect,
+    pub cancel: Rect,
+    pub message: Rect,
+    pub help: Rect,
+}
+
+pub fn setup_layout(area: Rect) -> SetupLayout {
+    let width = area.width.saturating_sub(4).min(84);
+    let [_, column, _] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
+    let [_, panel, help, _] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(16), Constraint::Length(1), Constraint::Fill(1)])
+            .areas(column);
+    let inner = panel.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let row = |offset: u16, height: u16| {
+        let y = (inner.y + offset).min(inner.bottom());
+        Rect::new(inner.x, y, inner.width, height.min(inner.bottom().saturating_sub(y)))
+    };
+    let arl = row(1, 3);
+    let reveal_width = 10.min(arl.width);
+    let reveal = Rect::new(arl.right().saturating_sub(reveal_width + 1), arl.y, reveal_width, arl.height.min(1));
+    let buttons = row(11, 1);
+    let [_, save, _, cancel, _] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(10),
+        Constraint::Length(3),
+        Constraint::Length(10),
+        Constraint::Fill(1),
+    ])
+    .areas(buttons);
+    SetupLayout {
+        panel,
+        arl,
+        reveal,
+        arl_hint: row(4, 1),
+        library: row(6, 3),
+        library_hint: row(9, 1),
+        save,
+        cancel,
+        message: row(13, 1),
+        help,
+    }
+}
+
+fn input_box(title: &str, focused: bool) -> Block<'_> {
+    let border = if focused { ACCENT } else { FAINT };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(border))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(if focused { ACCENT } else { MUTED }).bold()))
+}
+
+/// The end of the text that fits, so the cursor side stays visible.
+fn tail(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    let keep = width.saturating_sub(1);
+    std::iter::once('…').chain(chars[chars.len() - keep..].iter().copied()).collect()
+}
+
+fn button(label: &str, focused: bool) -> Paragraph<'_> {
+    let style = if focused { Style::new().fg(Color::Black).bg(ACCENT).bold() } else { Style::new().fg(Color::White).bg(TRACK) };
+    Paragraph::new(Span::styled(label, style)).alignment(Alignment::Center).style(style)
+}
+
+fn draw_setup(frame: &mut Frame, app: &App) {
+    let setup = &app.setup;
+    let layout = setup_layout(frame.area());
+    let focus = setup.focus();
+    frame.render_widget(panel("Music Fetcher Upbeat · Settings"), layout.panel);
+
+    let field_width = layout.arl.width.saturating_sub(3) as usize;
+    let cursor = |focused: bool| Span::styled(if focused { "▏" } else { "" }, Style::new().fg(ACCENT));
+    let arl_text = if setup.arl.is_empty() {
+        Span::styled("paste your ARL here", Style::new().fg(FAINT))
+    } else if setup.reveal {
+        Span::raw(tail(&setup.arl, field_width))
+    } else {
+        Span::raw(tail(&"•".repeat(setup.arl.chars().count()), field_width))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![arl_text, cursor(focus == Field::Arl)])).block(input_box("Deezer ARL", focus == Field::Arl)),
+        layout.arl,
+    );
+    let toggle = if setup.reveal { " ◉ hide " } else { " ◎ show " };
+    frame.render_widget(Paragraph::new(Span::styled(toggle, Style::new().fg(ACCENT))).alignment(Alignment::Right), layout.reveal);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "Signed in on deezer.com: F12 → Application → Cookies → copy the “arl” value",
+            Style::new().fg(MUTED),
+        )),
+        layout.arl_hint,
+    );
+
+    let library_text = if setup.library.is_empty() {
+        Span::styled("click to choose a folder", Style::new().fg(FAINT))
+    } else {
+        Span::raw(tail(&setup.library, field_width))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![library_text, cursor(focus == Field::Library)]))
+            .block(input_box("Library folder · click or Enter to browse", focus == Field::Library)),
+        layout.library,
+    );
+    let downloads = if setup.library.trim().is_empty() {
+        "the Download folder inside it".to_string()
+    } else {
+        std::path::Path::new(setup.library.trim()).join("Download").display().to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("Songs in this folder are never downloaded twice. New ones go to {downloads}"),
+            Style::new().fg(MUTED),
+        )),
+        layout.library_hint,
+    );
+
+    frame.render_widget(button("Save", focus == Field::Save), layout.save);
+    let cancel = if app.config.complete() { "Cancel" } else { "Quit" };
+    frame.render_widget(button(cancel, focus == Field::Cancel), layout.cancel);
+
+    let message = if setup.checking {
+        Span::styled("Checking your ARL with Deezer…", Style::new().fg(ACCENT))
+    } else if setup.picking {
+        Span::styled("Choose a folder in the window that opened…", Style::new().fg(ACCENT))
+    } else if let Some(message) = &setup.message {
+        Span::styled(format!("✗ {message}"), Style::new().fg(DIRTY))
+    } else {
+        Span::raw("")
+    };
+    frame.render_widget(Paragraph::new(message).alignment(Alignment::Center), layout.message);
+
+    let escape = if app.config.complete() { "Esc cancel" } else { "Esc quit" };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("Tab next  ·  Enter browse / save  ·  Ctrl+R show ARL  ·  Ctrl+S save  ·  {escape}"),
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        layout.help,
+    );
+}
+
+fn draw_player(frame: &mut Frame, app: &App) {
+    let Some(now) = &app.now else { return };
+    let [header, body, progress, status, help] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(5),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let (fixed_artist, fixed_title) = now.song.fixed();
+    let mut badges = vec![rating_badge(&now.song)];
+    if app.in_library(&now.song).is_some() {
+        badges.push(Span::raw(" "));
+        badges.push(badge("IN LIBRARY", OWNED));
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(fixed_title, Style::new().bold().fg(Color::White))),
+            Line::from(Span::styled(fixed_artist, Style::new().fg(MUTED))),
+            Line::from(badges),
+        ])
+        .alignment(Alignment::Center)
+        .block(Block::default().borders(Borders::BOTTOM).border_style(Style::new().fg(FAINT))),
+        header,
+    );
+
+    draw_lyrics(frame, app, now, body);
+
+    let position = app.player.as_ref().map_or(0.0, |p| p.position());
+    let (ratio, label) = match &now.load {
+        Load::Ready { duration } => ((position / duration).clamp(0.0, 1.0), format!("{} / {}", clock(position), clock(*duration))),
+        Load::Downloading { done, total } => (
+            total.filter(|t| *t > 0).map_or(0.0, |t| *done as f64 / t as f64).clamp(0.0, 1.0),
+            format!("Loading {}", progress_text(*done, *total)),
+        ),
+        Load::Decoding if now.local.is_some() => (0.0, "Loading from library…".into()),
+        Load::Decoding => (0.0, "Decoding…".into()),
+        Load::Failed(_) => (0.0, "Unavailable".into()),
+    };
+    let bar = progress.inner(ratatui::layout::Margin { horizontal: 2, vertical: 0 });
+    frame.render_widget(Paragraph::new(progress_bar(bar.width, ratio, &label)), bar);
+
+    let state = match (&now.load, &app.player) {
+        (Load::Failed(e), _) => Span::styled(format!("✗ {e}"), Style::new().fg(DIRTY)),
+        (_, None) => Span::styled(format!("✗ {}", app.audio_error.as_deref().unwrap_or("no audio")), Style::new().fg(DIRTY)),
+        (Load::Ready { .. }, Some(p)) if p.finished() => Span::styled("■ Finished", Style::new().fg(MUTED)),
+        (Load::Ready { .. }, Some(p)) if p.is_playing() => Span::styled("▶ Playing", Style::new().fg(ACCENT).bold()),
+        (Load::Ready { .. }, Some(_)) => Span::styled("▌▌ Paused", Style::new().fg(Color::Yellow).bold()),
+        _ => Span::styled("… Loading", Style::new().fg(MUTED)),
+    };
+    let volume = app.player.as_ref().map_or(0.0, |p| p.volume());
+    let filled = (volume * 10.0).round() as usize;
+    let mut first = vec![
+        state,
+        Span::raw("    "),
+        Span::styled("Vol ", Style::new().fg(MUTED)),
+        Span::styled("▮".repeat(filled), Style::new().fg(ACCENT)),
+        Span::styled("▯".repeat(10 - filled.min(10)), Style::new().fg(FAINT)),
+        Span::styled(format!(" {:.0}%", volume * 100.0), Style::new().fg(MUTED)),
+    ];
+    if now.local.is_some() {
+        first.push(Span::styled("    from library", Style::new().fg(OWNED).bold()));
+    }
+    if let LyricsState::Found(lyrics) = &now.lyrics {
+        let kind = if lyrics.word_synced { "word-synced" } else { "line-synced" };
+        first.push(Span::styled(format!("    lyrics: {kind} · {}", lyrics.source), Style::new().fg(FAINT)));
+    }
+    let second = match app.save_state(&now.song.id) {
+        Some(save) => save_line(save),
+        None => Line::raw(""),
+    };
+    frame.render_widget(Paragraph::new(vec![Line::from(first), second]).alignment(Alignment::Center), status);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "Space play/pause  ·  D download  ·  ↑↓ volume  ·  ←→ seek 5s  ·  Esc back to search",
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        help,
+    );
+}
+
+fn draw_lyrics(frame: &mut Frame, app: &App, now: &NowPlaying, area: Rect) {
+    let area = area.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let lyrics = match &now.lyrics {
+        LyricsState::Found(lyrics) => lyrics,
+        LyricsState::Loading => return centered_note(frame, area, "Looking for lyrics…"),
+        LyricsState::Missing => return centered_note(frame, area, "No synced lyrics found for this song."),
+    };
+    let time = app.player.as_ref().map_or(0.0, |p| p.position()) + lyrics.offset();
+    let current = lyrics.current(time);
+    let width = area.width.max(1) as usize;
+    let half = (area.height / 2) as usize;
+
+    let mut text: Vec<Line> = vec![Line::raw(""); half];
+    let mut before = 0usize;
+    for index in 0..lyrics.lines.len() {
+        let rendered = render_line(lyrics, index, current, time);
+        let height = rendered.width().div_ceil(width).max(1) + 1;
+        if current.is_some_and(|c| index < c) {
+            before += height;
+        }
+        text.push(rendered);
+        text.push(Line::raw(""));
+    }
+    let scroll = if current.is_some() { before } else { half.saturating_sub(1) };
+    frame.render_widget(
+        Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+}
+
+fn centered_note(frame: &mut Frame, area: Rect, note: &str) {
+    let [_, middle, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    frame.render_widget(Paragraph::new(Span::styled(note.to_string(), Style::new().fg(MUTED))).alignment(Alignment::Center), middle);
+}
+
+fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64) -> Line<'static> {
+    let line = &lyrics.lines[index];
+    let is_current = current == Some(index);
+    let past = current.is_some_and(|c| index < c);
+    let dim = Style::new().fg(if past { FAINT } else { MUTED });
+
+    if line.instrumental {
+        let notes = if is_current {
+            let count = 1 + ((time * 1.5).max(0.0) as usize % 3);
+            vec!["♪"; count].join("  ")
+        } else {
+            "♪".to_string()
+        };
+        return Line::from(Span::styled(notes, if is_current { Style::new().fg(ACCENT).bold() } else { dim }));
+    }
+    if !is_current {
+        return Line::from(Span::styled(line.text.clone(), dim));
+    }
+    if !lyrics.word_synced || line.words.is_empty() {
+        return Line::from(Span::styled(line.text.clone(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    }
+
+    let sung = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let unsung = Style::new().fg(Color::Rgb(200, 200, 210));
+    let mut spans = Vec::new();
+    for word in &line.words {
+        let mut sung_style = sung;
+        let mut unsung_style = unsung;
+        if word.background {
+            sung_style = sung_style.add_modifier(Modifier::ITALIC);
+            unsung_style = unsung_style.add_modifier(Modifier::ITALIC).fg(MUTED);
+        }
+        let progress = if word.duration > 0.0 { ((time - word.time) / word.duration).clamp(0.0, 1.0) } else if time >= word.time { 1.0 } else { 0.0 };
+        let trimmed = word.text.trim_end();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let lit = (progress * chars.len() as f64).ceil() as usize;
+        let lit = if time < word.time { 0 } else { lit.min(chars.len()) };
+        let (head, tail): (String, String) = (chars[..lit].iter().collect(), chars[lit..].iter().collect());
+        if !head.is_empty() {
+            spans.push(Span::styled(head, sung_style));
+        }
+        if !tail.is_empty() {
+            spans.push(Span::styled(tail, unsung_style));
+        }
+        let trailing = &word.text[trimmed.len()..];
+        if !trailing.is_empty() {
+            spans.push(Span::raw(trailing.to_string()));
+        }
+    }
+    Line::from(spans)
+}

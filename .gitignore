@@ -1,0 +1,7 @@
+/target
+*.exe
+*.pdb
+.env
+*.key
+*.pem
+config.ini

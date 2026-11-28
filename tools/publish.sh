@@ -14,7 +14,7 @@ CHANNEL='stable'
 PLATFORM='windows-x64'
 NAME='music-fetcher-upbeat.exe'
 DIR=$(cd "$(dirname "$0")/.." && pwd)
-VERSION_NAME=$(sed -n 's/^version = "\(.*\)"/\1/p' "$DIR/Cargo.toml" | head -n1)
+VERSION_NAME=$(sed -n 's/^version = "\(.*\)"/\1/p' "$DIR/Cargo.toml" | head -n1 | tr -d '\r')
 IFS=.- read -r MAJOR MINOR PATCH _ <<<"$VERSION_NAME"
 VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
 AUTH="Authorization: Bearer $GOSEALEUPDATER_API_KEY"

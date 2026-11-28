@@ -579,6 +579,7 @@ impl App {
         self.notice = None;
         self.info = None;
         self.searched_query = self.query.clone();
+        self.rescan();
         let (serial, client, tx) = (self.search_serial, self.client.clone(), self.tx.clone());
         thread::spawn(move || {
             let _ = tx.send(Event::Searched { serial, result: client.search(&query) });
@@ -636,6 +637,7 @@ impl App {
         self.session += 1;
         self.now = None;
         self.screen = Screen::Search;
+        self.rescan();
     }
 
     fn download(&mut self) {

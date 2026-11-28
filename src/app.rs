@@ -612,7 +612,8 @@ impl App {
                 Err(e) => return send(Save::Failed(e)),
             };
             send(Save::Converting);
-            match library::save(audio, &song, &staging, &downloads) {
+            let cover = client.cover(&song);
+            match library::save(audio, &song, cover, &staging, &downloads) {
                 Ok(path) => send(Save::Saved(path)),
                 Err(e) => send(Save::Failed(e)),
             }

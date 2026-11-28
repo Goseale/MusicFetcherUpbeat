@@ -21,13 +21,18 @@ const STRIPE: usize = 2048;
 const SECRET: &[u8; 16] = b"g4el58wc0zvf9na1";
 const IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Song {
     pub id: String,
     pub title: String,
     pub artists: Vec<String>,
     pub explicit: bool,
     pub isrc: Option<String>,
+    pub album: Option<String>,
+    pub date: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub cover_url: Option<String>,
 }
 
 impl Song {
@@ -152,17 +157,23 @@ impl Client {
                 s.explicit == explicit && s.title.eq_ignore_ascii_case(&title) && s.main_artist().eq_ignore_ascii_case(&artist)
             });
             if !duplicate {
-                songs.push(Song { id, title, artists: vec![artist], explicit, isrc: None });
+                songs.push(Song { id, title, artists: vec![artist], explicit, ..Song::default() });
             }
         }
         Ok(songs)
     }
 
-    /// Adds the ISRC (used by the lyric lookup) and every credited artist,
-    /// which the search results leave out.
+    /// Adds what the search results leave out: the ISRC (used by the lyric
+    /// lookup), every credited artist, and the album details for the tags.
     pub fn details(&self, song: &mut Song) -> Result<(), String> {
         let body = self.public(&format!("https://api.deezer.com/track/{}", song.id), &[])?;
+        let album = &body["album"];
         song.isrc = text(&body["isrc"]).or(song.isrc.take());
+        song.album = text(&album["title"]);
+        song.date = text(&body["release_date"]).or_else(|| text(&album["release_date"])).filter(|d| !d.starts_with("0000"));
+        song.track_number = body["track_position"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+        song.disc_number = body["disk_number"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+        song.cover_url = text(&album["cover_xl"]).or_else(|| text(&album["cover_big"]));
         let mut artists: Vec<String> = Vec::new();
         for name in body["contributors"].as_array().into_iter().flatten().filter_map(|c| text(&c["name"])) {
             if !artists.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
@@ -175,6 +186,14 @@ impl Client {
             song.artists = artists;
         }
         Ok(())
+    }
+
+    /// The album cover as JPEG bytes, or `None` when there is none to fetch.
+    pub fn cover(&self, song: &Song) -> Option<Vec<u8>> {
+        let response = self.agent.get(song.cover_url.as_deref()?).timeout(Duration::from_secs(20)).call().ok()?;
+        let mut bytes = Vec::new();
+        response.into_reader().take(10 << 20).read_to_end(&mut bytes).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     fn cookie(&self, sid: Option<&str>) -> String {
@@ -387,8 +406,7 @@ mod tests {
             id: "x".into(),
             title: "WITH ME".into(),
             artists: vec!["SEGA SOUND TEAM".into(), "Jun Senoue".into(), "Emma".into(), "Tinna".into()],
-            explicit: false,
-            isrc: None,
+            ..Song::default()
         };
         assert_eq!(song.fixed(), ("SEGA SOUND TEAM".into(), "WITH ME (Feat. Jun Senoue, Emma & Tinna)".into()));
     }

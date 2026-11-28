@@ -4,6 +4,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use lofty::config::WriteOptions;
+use lofty::picture::{Picture, PictureType};
+use lofty::prelude::*;
+use lofty::tag::Tag;
+
 use crate::api::{Audio, Song};
 use crate::audio::{command, ffmpeg_error};
 
@@ -108,9 +113,36 @@ fn free_name(dir: &Path, stem: &str) -> PathBuf {
     (2..).map(|n| dir.join(format!("{stem} ({n}).mp3"))).find(|p| !p.exists()).expect("unbounded")
 }
 
-/// Writes the download as an MP3 in `downloads` and lets Featfix fix its
-/// name and tags. Returns the final path.
-pub fn save(audio: Audio, song: &Song, staging: &Path, downloads: &Path) -> Result<PathBuf, String> {
+/// Album, date, track and disc numbers, ISRC and cover. Title and artist are
+/// left to Featfix, which keeps every frame it does not set.
+fn write_details(path: &Path, song: &Song, cover: Option<Vec<u8>>) -> Result<(), String> {
+    let mut file = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    if file.primary_tag().is_none() {
+        file.insert_tag(Tag::new(file.primary_tag_type()));
+    }
+    let tag = file.primary_tag_mut().ok_or("no tag")?;
+    let mut set = |key: ItemKey, value: Option<String>| {
+        if let Some(value) = value {
+            tag.insert_text(key, value);
+        }
+    };
+    set(ItemKey::AlbumTitle, song.album.clone());
+    set(ItemKey::AlbumArtist, (!song.main_artist().is_empty()).then(|| song.main_artist().to_string()));
+    set(ItemKey::RecordingDate, song.date.clone());
+    set(ItemKey::TrackNumber, song.track_number.map(|n| n.to_string()));
+    set(ItemKey::DiscNumber, song.disc_number.map(|n| n.to_string()));
+    set(ItemKey::Isrc, song.isrc.clone());
+    if let Some(mut picture) = cover.and_then(|bytes| Picture::from_reader(&mut bytes.as_slice()).ok()) {
+        picture.set_pic_type(PictureType::CoverFront);
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(picture);
+    }
+    tag.save_to_path(path, WriteOptions::default().use_id3v23(true)).map_err(|e| e.to_string())
+}
+
+/// Writes the download as an MP3 in `downloads`, adds the album details and
+/// cover, and lets Featfix fix its name, title and artist. Returns the final path.
+pub fn save(audio: Audio, song: &Song, cover: Option<Vec<u8>>, staging: &Path, downloads: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(staging).map_err(|e| format!("cannot create {} ({e})", staging.display()))?;
     fs::create_dir_all(downloads).map_err(|e| format!("cannot create {} ({e})", downloads.display()))?;
     let mp3 = staging.join(format!("save-{}.mp3", song.id));
@@ -122,6 +154,10 @@ pub fn save(audio: Audio, song: &Song, staging: &Path, downloads: &Path) -> Resu
         let converted = convert_to_mp3(&source, &mp3);
         let _ = fs::remove_file(&source);
         converted?;
+    }
+    if let Err(e) = write_details(&mp3, song, cover) {
+        let _ = fs::remove_file(&mp3);
+        return Err(format!("cannot write the album tags ({e})"));
     }
     let target = free_name(downloads, &featfix::naming::sanitize_file_name(&song.raw_stem()));
     fs::rename(&mp3, &target).map_err(|e| {

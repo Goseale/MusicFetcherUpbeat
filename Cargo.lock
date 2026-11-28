@@ -869,6 +869,7 @@ dependencies = [
  "blowfish",
  "crossterm",
  "featfix",
+ "lofty",
  "md5",
  "ratatui",
  "rodio",

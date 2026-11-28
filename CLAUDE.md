@@ -5,7 +5,9 @@ as a Featfix-named MP3, using the user's own Deezer ARL. It talks to no private 
 
 - `src/api.rs`: Deezer.
   - Search: public `api.deezer.com/search` (25 hits, same title/artist/rating deduplicated, top 5 shown).
-  - Opening a song: `/track/<id>` adds the ISRC (lyrics) and all contributors (Featfix feat. naming).
+  - Opening a song: `/track/<id>` adds the ISRC (lyrics), all contributors (Featfix feat. naming) and the
+    album, date, track/disc number and `cover_xl` URL. Deezer files carry no tags, so `library::save` writes
+    these (ID3v2.3, front cover) with lofty before `featfix::fix_file` sets title and artist.
   - Audio: `deezer.getUserData` with cookie `arl` gives `checkForm` (api token), `sid` cookie and
     `USER.OPTIONS.license_token`; `USER_ID` 0 means a bad ARL (errors start with `ARL_REJECTED`, which sends the
     app back to setup). Then `song.getData` → `TRACK_TOKEN` → POST `media.deezer.com/v1/get_url`. Deezer

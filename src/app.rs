@@ -13,6 +13,7 @@ use crate::audio::{self, Pcm, Player};
 use crate::config::{self, Config};
 use crate::library::{self, Index};
 use crate::lyrics::{self, Lyrics};
+use crate::update::{self, Update};
 use crate::{picker, ui};
 
 pub const RESULT_COUNT: usize = 5;
@@ -95,6 +96,27 @@ impl Save {
     }
 }
 
+pub enum UpdateState {
+    Prompt,
+    Downloading { done: u64, total: u64 },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChoice {
+    Update,
+    Later,
+    Skip,
+}
+
+pub const UPDATE_CHOICES: [UpdateChoice; 3] = [UpdateChoice::Update, UpdateChoice::Later, UpdateChoice::Skip];
+
+pub struct UpdatePrompt {
+    pub update: Update,
+    pub state: UpdateState,
+    pub focus: UpdateChoice,
+}
+
 pub struct NowPlaying {
     pub song: Song,
     pub load: Load,
@@ -115,6 +137,9 @@ pub enum Event {
     Details { session: u64, song: Song },
     ArlChecked { serial: u64, result: Result<(Client, Account), String> },
     FolderPicked(Option<PathBuf>),
+    UpdateFound(Update),
+    UpdateProgress { done: u64, total: u64 },
+    UpdateInstalled(Result<PathBuf, String>),
 }
 
 pub struct App {
@@ -138,6 +163,9 @@ pub struct App {
     pub now: Option<NowPlaying>,
     session: u64,
     pub saves: HashMap<String, (String, Save)>,
+    pub update: Option<UpdatePrompt>,
+    /// Set once an update is installed; `main` starts this exe after quitting.
+    pub relaunch: Option<PathBuf>,
     pub quit: bool,
 }
 
@@ -173,8 +201,17 @@ impl App {
             now: None,
             session: 0,
             saves: HashMap::new(),
+            update: None,
+            relaunch: None,
             quit: false,
         };
+        update::cleanup();
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            if let Ok(Some(found)) = update::check() {
+                let _ = tx.send(Event::UpdateFound(found));
+            }
+        });
         if complete {
             app.rescan();
         } else {
@@ -324,6 +361,9 @@ impl App {
     }
 
     pub fn on_paste(&mut self, pasted: &str) {
+        if self.update.is_some() {
+            return;
+        }
         match self.screen {
             Screen::Setup => {
                 let arl = self.setup.focus() == Field::Arl;
@@ -337,7 +377,7 @@ impl App {
     }
 
     pub fn on_click(&mut self, column: u16, row: u16, area: Rect) {
-        if !matches!(self.screen, Screen::Setup) {
+        if !matches!(self.screen, Screen::Setup) || self.update.is_some() {
             return;
         }
         let layout = ui::setup_layout(area);
@@ -422,6 +462,24 @@ impl App {
                     self.setup.library = path.display().to_string();
                     self.setup.message = None;
                     self.setup.focus = Some(Field::Save);
+                }
+            }
+            Event::UpdateFound(found) if found.version_code != config::load_skipped_update() => {
+                self.update = Some(UpdatePrompt { update: found, state: UpdateState::Prompt, focus: UpdateChoice::Update });
+            }
+            Event::UpdateFound(_) => {}
+            Event::UpdateProgress { done, total } => {
+                if let Some(prompt) = &mut self.update {
+                    prompt.state = UpdateState::Downloading { done, total };
+                }
+            }
+            Event::UpdateInstalled(Ok(exe)) => {
+                self.relaunch = Some(exe);
+                self.quit = true;
+            }
+            Event::UpdateInstalled(Err(e)) => {
+                if let Some(prompt) = &mut self.update {
+                    prompt.state = UpdateState::Failed(e);
                 }
             }
             Event::Indexed(index) => self.index = Some(index),
@@ -583,6 +641,10 @@ impl App {
     fn download(&mut self) {
         let Some(now) = &self.now else { return };
         let song = now.song.clone();
+        if let Some(path) = self.in_library(&song) {
+            library::reveal(&path);
+            return;
+        }
         let current = self.saves.get(&song.id).map(|(_, s)| s.clone());
         if current.as_ref().is_some_and(Save::busy) {
             return;
@@ -629,11 +691,63 @@ impl App {
             self.quit = true;
             return;
         }
+        if self.update.is_some() {
+            return self.on_update_key(key);
+        }
         match self.screen {
             Screen::Setup => self.on_setup_key(key),
             Screen::Search => self.on_search_key(key),
             Screen::Player => self.on_player_key(key),
         }
+    }
+
+    fn on_update_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = &mut self.update else { return };
+        if matches!(prompt.state, UpdateState::Downloading { .. }) {
+            return;
+        }
+        let index = UPDATE_CHOICES.iter().position(|c| *c == prompt.focus).unwrap_or(0);
+        let choice = match key.code {
+            KeyCode::Left | KeyCode::BackTab => {
+                prompt.focus = UPDATE_CHOICES[(index + UPDATE_CHOICES.len() - 1) % UPDATE_CHOICES.len()];
+                return;
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                prompt.focus = UPDATE_CHOICES[(index + 1) % UPDATE_CHOICES.len()];
+                return;
+            }
+            KeyCode::Enter => prompt.focus,
+            KeyCode::Char('u' | 'U') => UpdateChoice::Update,
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => UpdateChoice::Later,
+            KeyCode::Char('s' | 'S') => UpdateChoice::Skip,
+            _ => return,
+        };
+        match choice {
+            UpdateChoice::Update => self.install_update(),
+            UpdateChoice::Later => self.update = None,
+            UpdateChoice::Skip => {
+                config::save_skipped_update(prompt.update.version_code);
+                self.update = None;
+            }
+        }
+    }
+
+    fn install_update(&mut self) {
+        let busy = self.saves.values().any(|(_, s)| s.busy());
+        let Some(prompt) = &mut self.update else { return };
+        if busy {
+            prompt.state = UpdateState::Failed("Wait for the song being saved to finish, then update.".into());
+            return;
+        }
+        prompt.state = UpdateState::Downloading { done: 0, total: 0 };
+        let (found, tx) = (prompt.update.clone(), self.tx.clone());
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let result = update::install(&found, |done, total| {
+                let _ = progress_tx.send(Event::UpdateProgress { done, total });
+            });
+            let _ = tx.send(Event::UpdateInstalled(result));
+        });
     }
 
     fn on_search_key(&mut self, key: KeyEvent) {

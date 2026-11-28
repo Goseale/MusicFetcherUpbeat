@@ -6,9 +6,10 @@ mod library;
 mod lyrics;
 mod picker;
 mod ui;
+mod update;
 
 use std::io;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind};
@@ -19,8 +20,21 @@ fn main() -> ExitCode {
     let mut app = app::App::new(config::load());
     let result = run(&mut terminal, &mut app);
     app.shutdown();
+    let relaunch = app.relaunch.take();
+    drop(app);
     let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
+    if let (Ok(()), Some(exe)) = (&result, relaunch) {
+        // The new exe runs in this console; waiting keeps the terminal tab open.
+        return match Command::new(&exe).args(std::env::args_os().skip(1)).status() {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("Music Fetcher Upbeat was updated but could not restart ({e}). Open it again.");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

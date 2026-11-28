@@ -34,6 +34,11 @@ as a Featfix-named MP3, using the user's own Deezer ARL. It talks to no private 
 - Settings: `%APPDATA%\MusicFetcherUpbeat\config.ini` (`arl`, `library`, optional `downloads`, default
   `<library>\Download`); the volume is written to `volume.txt` beside it on every change (first run: 30%).
   Never commit an ARL.
+- `src/update.rs`: GosealeUpdater client. On launch it fetches the signed `stable` manifest for `windows-x64`
+  (Ed25519 key `gu-2026-11` embedded), and a newer release opens a prompt with its notes: update now, not now
+  (asks again next launch) or skip this version (`skipped_update.txt` in the settings folder). Updating downloads
+  with no redirects, checks size + SHA-256, renames the running exe to `.old`, moves the new one in and `main`
+  runs it in the same console. The versionCode is `major*10000 + minor*100 + patch` of the Cargo.toml version.
 - Depends on `../Featfix` by path (its `src/lib.rs`), so both folders must sit side by side when building.
 
 ## Build (Overlord only)
@@ -46,6 +51,20 @@ XWIN_ACCEPT_LICENSE=1 XWIN_CACHE_DIR=/root/BUILD_TASK/_xwin-cache \
   cargo xwin build --release --target x86_64-pc-windows-msvc
 # copy target/x86_64-pc-windows-msvc/release/music-fetcher-upbeat.exe back to target/release/
 ```
+
+## Releases
+
+Every change that reaches the user ships as an update. Bump `version` in `Cargo.toml` (versionCodes must only go
+up), build on Overlord, then publish the exe there with `tools/publish.sh`. The key is in
+`C:\Users\Goseale\.codex\CREDENTIALS.md`; pipe it over stdin, never put it on a command line or in a file:
+
+```sh
+ssh ... 'read -r GOSEALEUPDATER_API_KEY; export GOSEALEUPDATER_API_KEY; cd /root/BUILD_TASK/MusicFetcherUpbeat &&
+  bash tools/publish.sh target/x86_64-pc-windows-msvc/release/music-fetcher-upbeat.exe notes.txt' <<< "$KEY"
+```
+
+Patch notes are shown in the app's update prompt: a few short lines, one change per line, written for the user
+(what they will notice), no internals.
 
 ## Practical notes
 

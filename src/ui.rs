@@ -2,11 +2,12 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::api::Song;
-use crate::app::{App, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen};
+use crate::app::{App, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState};
 use crate::lyrics::Lyrics;
+use crate::update;
 
 const ACCENT: Color = Color::Rgb(94, 234, 212);
 const DIRTY: Color = Color::Rgb(239, 68, 68);
@@ -23,6 +24,80 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Screen::Search => draw_search(frame, app),
         Screen::Player => draw_player(frame, app),
     }
+    if let Some(prompt) = &app.update {
+        draw_update(frame, prompt);
+    }
+}
+
+fn draw_update(frame: &mut Frame, prompt: &UpdatePrompt) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(76);
+    let text_width = width.saturating_sub(4).max(1) as usize;
+    let notes: Vec<Line> = if prompt.update.notes.trim().is_empty() {
+        vec![Line::from(Span::styled("No patch notes for this version.", Style::new().fg(MUTED)))]
+    } else {
+        prompt.update.notes.trim().lines().map(|l| Line::raw(l.to_string())).collect()
+    };
+    let note_rows: usize = notes.iter().map(|l| l.width().div_ceil(text_width).max(1)).sum();
+    let height = (note_rows as u16 + 9).min(area.height.saturating_sub(2)).max(9.min(area.height));
+    let [_, column, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
+    let [_, popup, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(height), Constraint::Fill(1)]).areas(column);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(panel("Update available"), popup);
+
+    let inner = popup.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let [heading, _, changes, notes_area, _, actions, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("Version {} is out", prompt.update.version_name), Style::new().fg(Color::White).bold()),
+            Span::styled(format!("   you have {}", update::VERSION), Style::new().fg(MUTED)),
+        ])),
+        heading,
+    );
+    frame.render_widget(Paragraph::new(Span::styled("What's new", Style::new().fg(ACCENT).bold())), changes);
+    frame.render_widget(Paragraph::new(notes).wrap(Wrap { trim: false }), notes_area);
+
+    match &prompt.state {
+        UpdateState::Downloading { done, total } => {
+            let ratio = if *total > 0 { *done as f64 / *total as f64 } else { 0.0 };
+            let label = format!("Downloading {}", progress_text(*done, (*total > 0).then_some(*total)));
+            frame.render_widget(Paragraph::new(progress_bar(actions.width, ratio, &label)), actions);
+        }
+        _ => {
+            let label = |choice: UpdateChoice| match choice {
+                UpdateChoice::Update => "Update now",
+                UpdateChoice::Later => "Not now",
+                UpdateChoice::Skip => "Skip this version",
+            };
+            let mut constraints = vec![Constraint::Fill(1)];
+            for (i, choice) in UPDATE_CHOICES.iter().enumerate() {
+                if i > 0 {
+                    constraints.push(Constraint::Length(2));
+                }
+                constraints.push(Constraint::Length(label(*choice).len() as u16 + 4));
+            }
+            constraints.push(Constraint::Fill(1));
+            let cells = Layout::horizontal(constraints).split(actions);
+            for (i, choice) in UPDATE_CHOICES.iter().enumerate() {
+                frame.render_widget(button(label(*choice), prompt.focus == *choice), cells[1 + i * 2]);
+            }
+        }
+    }
+    let help_line = match &prompt.state {
+        UpdateState::Failed(e) => Span::styled(format!("✗ Update failed: {e}"), Style::new().fg(DIRTY)),
+        UpdateState::Downloading { .. } => Span::styled("The app restarts by itself when the download is done.", Style::new().fg(MUTED)),
+        UpdateState::Prompt => Span::styled("U update  ·  Esc not now  ·  S skip this version  ·  ←→ choose", Style::new().fg(MUTED)),
+    };
+    frame.render_widget(Paragraph::new(help_line).alignment(Alignment::Center), help);
 }
 
 fn panel(title: &str) -> Block<'_> {
@@ -122,6 +197,7 @@ fn draw_search(frame: &mut Frame, app: &App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("♫ Music Fetcher Upbeat", Style::new().fg(ACCENT).bold()),
+            Span::styled(format!(" v{}", update::VERSION), Style::new().fg(FAINT)),
             Span::styled(format!("   saves to {}", app.config.downloads().display()), Style::new().fg(MUTED)),
         ])),
         header.inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 }),
@@ -423,9 +499,10 @@ fn draw_player(frame: &mut Frame, app: &App) {
     };
     frame.render_widget(Paragraph::new(vec![Line::from(first), second]).alignment(Alignment::Center), status);
 
+    let save_key = if app.in_library(&now.song).is_some() { "D show in Explorer" } else { "D download" };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            "Space play/pause  ·  D download  ·  ↑↓ volume  ·  ←→ seek 5s  ·  Esc back to search",
+            format!("Space play/pause  ·  {save_key}  ·  ↑↓ volume  ·  ←→ seek 5s  ·  Esc back to search"),
             Style::new().fg(MUTED),
         ))
         .alignment(Alignment::Center),

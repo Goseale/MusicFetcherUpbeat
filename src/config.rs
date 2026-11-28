@@ -46,6 +46,16 @@ pub fn save_volume(volume: f32) {
     let _ = fs::write(dir().join("volume.txt"), format!("{volume:.2}"));
 }
 
+/// The versionCode of the update the user chose to skip, 0 when none.
+pub fn load_skipped_update() -> u64 {
+    fs::read_to_string(dir().join("skipped_update.txt")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+pub fn save_skipped_update(version_code: u64) {
+    let _ = fs::create_dir_all(dir());
+    let _ = fs::write(dir().join("skipped_update.txt"), version_code.to_string());
+}
+
 /// Reads `%APPDATA%\MusicFetcherUpbeat\config.ini` (`key = value` lines).
 /// Missing keys stay empty; the setup screen fills them in.
 pub fn load() -> Config {

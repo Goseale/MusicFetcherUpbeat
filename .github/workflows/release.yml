@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: MusicFetcherUpbeat
+      - uses: actions/checkout@v4
+        with:
+          repository: Goseale/Featfix
+          ssh-key: ${{ secrets.FEATFIX_DEPLOY_KEY }}
+          path: Featfix
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: MusicFetcherUpbeat
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        working-directory: MusicFetcherUpbeat
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr -d '\r')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - name: Build
+        working-directory: MusicFetcherUpbeat
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: music-fetcher-upbeat
+          path: MusicFetcherUpbeat/target/release/music-fetcher-upbeat.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the release notes from the tag message
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '/-----BEGIN/,$d' > notes.txt
+          if ! grep -q '[^[:space:]]' notes.txt; then
+            echo "::error::$GITHUB_REF_NAME has no message; create it with git tag -a $GITHUB_REF_NAME -m \"notes\""
+            exit 1
+          fi
+          cat notes.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: music-fetcher-upbeat
+          path: dist
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.txt
+          gh release upload "$GITHUB_REF_NAME" dist/music-fetcher-upbeat.exe --clobber
+      - name: Publish to GosealeUpdater
+        env:
+          GOSEALEUPDATER_API_KEY: ${{ secrets.GOSEALEUPDATER_API_KEY }}
+        run: bash tools/publish.sh dist/music-fetcher-upbeat.exe notes.txt

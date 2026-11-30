@@ -7,6 +7,8 @@ pub struct Config {
     pub library: PathBuf,
     /// Set only when `downloads` is in the file; otherwise `<library>\Download`.
     pub downloads_override: Option<PathBuf>,
+    /// Enter in the results saves the song to the library before playing it.
+    pub download_on_enter: bool,
 }
 
 impl Config {
@@ -75,24 +77,47 @@ fn parse(text: &str) -> Config {
             "arl" => config.arl = value,
             "library" => config.library = value.into(),
             "downloads" if !value.is_empty() => config.downloads_override = Some(value.into()),
+            "download_on_enter" => {
+                config.download_on_enter = matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1")
+            }
             _ => {}
         }
     }
     config
 }
 
-pub fn save(config: &Config) -> Result<(), String> {
-    fs::create_dir_all(dir()).map_err(|e| format!("cannot create {} ({e})", dir().display()))?;
+fn serialize(config: &Config) -> String {
     let mut text = format!("arl = {}\nlibrary = {}\n", config.arl, config.library.display());
     if let Some(downloads) = &config.downloads_override {
         text.push_str(&format!("downloads = {}\n", downloads.display()));
     }
-    fs::write(path(), text).map_err(|e| format!("cannot write {} ({e})", path().display()))
+    text.push_str(&format!("download_on_enter = {}\n", config.download_on_enter));
+    text
+}
+
+pub fn save(config: &Config) -> Result<(), String> {
+    fs::create_dir_all(dir()).map_err(|e| format!("cannot create {} ({e})", dir().display()))?;
+    fs::write(path(), serialize(config)).map_err(|e| format!("cannot write {} ({e})", path().display()))
 }
 
 /// A starting point for the library field on first run.
 pub fn suggested_library() -> Option<PathBuf> {
     let music = Path::new(&std::env::var_os("USERPROFILE")?).join("Music");
     music.is_dir().then_some(music)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_on_enter_is_off_by_default_and_survives_a_save() {
+        let old = parse("arl = abc\nlibrary = D:\\Music\n");
+        assert!(!old.download_on_enter);
+        let read = parse(&serialize(&Config { download_on_enter: true, ..old }));
+        assert!(read.download_on_enter);
+        assert_eq!((read.arl.as_str(), read.library), ("abc", PathBuf::from("D:\\Music")));
+        assert!(parse("download_on_enter = On").download_on_enter);
+    }
 }
 

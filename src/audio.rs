@@ -23,7 +23,7 @@ impl Pcm {
     }
 }
 
-pub fn command(program: &str) -> Command {
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -41,14 +41,14 @@ pub fn ffmpeg_error(stderr: &[u8]) -> String {
 }
 
 pub fn decode(file: &Path) -> Result<Pcm, String> {
-    let output = command("ffmpeg")
+    let output = command(crate::ffmpeg::program())
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(file)
         .args(["-vn", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("ffmpeg is not available ({e})"))?;
+        .map_err(crate::ffmpeg::start_error)?;
     if !output.status.success() {
         return Err(format!("ffmpeg could not decode the song: {}", ffmpeg_error(&output.stderr)));
     }

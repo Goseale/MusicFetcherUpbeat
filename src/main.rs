@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod audio;
 mod config;
+mod ffmpeg;
 mod library;
 mod lyrics;
 mod picker;

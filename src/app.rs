@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
@@ -11,6 +12,7 @@ use ratatui::layout::{Position, Rect};
 use crate::api::{ARL_REJECTED, Account, Client, Song};
 use crate::audio::{self, Pcm, Player};
 use crate::config::{self, Config};
+use crate::ffmpeg::{self, Source};
 use crate::library::{self, Index};
 use crate::lyrics::{self, Lyrics};
 use crate::update::{self, Update};
@@ -28,16 +30,19 @@ pub enum Screen {
 pub enum Field {
     Arl,
     Library,
+    DownloadOnEnter,
+    Ffmpeg,
     Save,
     Cancel,
 }
 
-const FIELDS: [Field; 4] = [Field::Arl, Field::Library, Field::Save, Field::Cancel];
+const FIELDS: [Field; 6] = [Field::Arl, Field::Library, Field::DownloadOnEnter, Field::Ffmpeg, Field::Save, Field::Cancel];
 
 #[derive(Default)]
 pub struct Setup {
     pub arl: String,
     pub library: String,
+    pub download_on_enter: bool,
     pub focus: Option<Field>,
     pub reveal: bool,
     pub checking: bool,
@@ -67,6 +72,8 @@ impl Setup {
 }
 
 pub enum Load {
+    /// Saving to the library first; progress lives in the song's `Save` state.
+    Saving,
     Downloading { done: u64, total: Option<u64> },
     Decoding,
     Ready { duration: f64 },
@@ -91,9 +98,17 @@ pub enum Save {
 }
 
 impl Save {
-    fn busy(&self) -> bool {
+    pub fn busy(&self) -> bool {
         matches!(self, Save::Checking | Save::Downloading { .. } | Save::Converting)
     }
+}
+
+pub enum FfmpegState {
+    Checking,
+    Found(Source),
+    Missing,
+    Installing { done: u64, total: Option<u64> },
+    Failed(String),
 }
 
 pub enum UpdateState {
@@ -134,7 +149,12 @@ pub enum Event {
     Loaded { session: u64, result: Result<Pcm, String> },
     LyricsDone { session: u64, lyrics: Option<Lyrics> },
     SaveState { id: String, state: Save },
+    /// A save started by Enter found the song already in the library.
+    SaveDropped { id: String },
     Details { session: u64, song: Song },
+    FfmpegFound(Option<Source>),
+    FfmpegProgress { done: u64, total: Option<u64> },
+    FfmpegInstalled(Result<PathBuf, String>),
     ArlChecked { serial: u64, result: Result<(Client, Account), String> },
     FolderPicked(Option<PathBuf>),
     UpdateFound(Update),
@@ -162,7 +182,14 @@ pub struct App {
     pub index: Option<Index>,
     pub now: Option<NowPlaying>,
     session: u64,
+    /// The current session for worker threads, so a save started by Enter
+    /// skips decoding once the player is gone.
+    live_session: Arc<AtomicU64>,
     pub saves: HashMap<String, (String, Save)>,
+    /// The explicit song whose save Enter is waiting to have confirmed.
+    pub pending_explicit: Option<String>,
+    pub ffmpeg: FfmpegState,
+    pub ffmpeg_prompt: bool,
     pub update: Option<UpdatePrompt>,
     /// Set once an update is installed; `main` starts this exe after quitting.
     pub relaunch: Option<PathBuf>,
@@ -200,7 +227,11 @@ impl App {
             index: None,
             now: None,
             session: 0,
+            live_session: Arc::default(),
             saves: HashMap::new(),
+            pending_explicit: None,
+            ffmpeg: FfmpegState::Checking,
+            ffmpeg_prompt: false,
             update: None,
             relaunch: None,
             quit: false,
@@ -211,6 +242,10 @@ impl App {
             if let Ok(Some(found)) = update::check() {
                 let _ = tx.send(Event::UpdateFound(found));
             }
+        });
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::FfmpegFound(ffmpeg::find()));
         });
         if complete {
             app.rescan();
@@ -238,6 +273,7 @@ impl App {
         self.setup = Setup {
             arl: self.config.arl.clone(),
             library: library.display().to_string(),
+            download_on_enter: self.config.download_on_enter,
             message,
             serial: self.setup.serial + 1,
             ..Setup::default()
@@ -288,6 +324,7 @@ impl App {
             arl: self.setup.arl.clone(),
             library: PathBuf::from(self.setup.library.trim()),
             downloads_override: self.config.downloads_override.clone(),
+            download_on_enter: self.setup.download_on_enter,
         };
         if let Err(e) = crate::config::save(&config) {
             self.setup.message = Some(e);
@@ -340,9 +377,14 @@ impl App {
             KeyCode::Enter => match self.setup.focus() {
                 Field::Arl => self.setup.focus = Some(Field::Library),
                 Field::Library => self.pick_library(),
+                Field::DownloadOnEnter => self.setup.download_on_enter = !self.setup.download_on_enter,
+                Field::Ffmpeg => self.install_ffmpeg(),
                 Field::Save => self.save_setup(),
                 Field::Cancel => self.close_setup(),
             },
+            KeyCode::Char(' ') if self.setup.focus() == Field::DownloadOnEnter => {
+                self.setup.download_on_enter = !self.setup.download_on_enter;
+            }
             KeyCode::Backspace => {
                 if let Some(text) = self.setup.text_field() {
                     text.pop();
@@ -361,7 +403,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, pasted: &str) {
-        if self.update.is_some() {
+        if self.update.is_some() || self.ffmpeg_prompt {
             return;
         }
         match self.screen {
@@ -377,7 +419,7 @@ impl App {
     }
 
     pub fn on_click(&mut self, column: u16, row: u16, area: Rect) {
-        if !matches!(self.screen, Screen::Setup) || self.update.is_some() {
+        if !matches!(self.screen, Screen::Setup) || self.update.is_some() || self.ffmpeg_prompt {
             return;
         }
         let layout = ui::setup_layout(area);
@@ -389,6 +431,12 @@ impl App {
             self.setup.focus = Some(Field::Arl);
         } else if layout.library.contains(at) {
             self.pick_library();
+        } else if layout.download_on_enter.contains(at) {
+            self.setup.focus = Some(Field::DownloadOnEnter);
+            self.setup.download_on_enter = !self.setup.download_on_enter;
+        } else if layout.ffmpeg.contains(at) {
+            self.setup.focus = Some(Field::Ffmpeg);
+            self.install_ffmpeg();
         } else if layout.save.contains(at) {
             self.setup.focus = Some(Field::Save);
             self.save_setup();
@@ -420,6 +468,30 @@ impl App {
 
     pub fn in_library(&self, song: &Song) -> Option<PathBuf> {
         self.index.as_ref()?.find(song).map(PathBuf::from)
+    }
+
+    /// Downloads a private ffmpeg unless one is found or already downloading.
+    fn install_ffmpeg(&mut self) {
+        if matches!(self.ffmpeg, FfmpegState::Checking | FfmpegState::Found(_) | FfmpegState::Installing { .. }) {
+            return;
+        }
+        self.ffmpeg = FfmpegState::Installing { done: 0, total: None };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let result = ffmpeg::install(|done, total| {
+                let _ = progress_tx.send(Event::FfmpegProgress { done, total });
+            });
+            let _ = tx.send(Event::FfmpegInstalled(result));
+        });
+    }
+
+    fn on_ffmpeg_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => self.ffmpeg_prompt = false,
+            KeyCode::Enter | KeyCode::Char('i' | 'I') => self.install_ffmpeg(),
+            _ => {}
+        }
     }
 
     pub fn drain_events(&mut self) {
@@ -480,6 +552,33 @@ impl App {
             Event::UpdateInstalled(Err(e)) => {
                 if let Some(prompt) = &mut self.update {
                     prompt.state = UpdateState::Failed(e);
+                }
+            }
+            Event::FfmpegFound(found) => {
+                if matches!(self.ffmpeg, FfmpegState::Checking) {
+                    self.ffmpeg = match found {
+                        Some(source) => FfmpegState::Found(source),
+                        None => {
+                            self.ffmpeg_prompt = true;
+                            FfmpegState::Missing
+                        }
+                    };
+                }
+            }
+            Event::FfmpegProgress { done, total } => {
+                if let FfmpegState::Installing { .. } = self.ffmpeg {
+                    self.ffmpeg = FfmpegState::Installing { done, total };
+                }
+            }
+            Event::FfmpegInstalled(Ok(_)) => {
+                self.ffmpeg = FfmpegState::Found(Source::Private);
+                self.ffmpeg_prompt = false;
+                self.info = Some("ffmpeg is installed. Songs can play now.".into());
+            }
+            Event::FfmpegInstalled(Err(e)) => self.ffmpeg = FfmpegState::Failed(e),
+            Event::SaveDropped { id } => {
+                if self.saves.get(&id).is_some_and(|(_, s)| matches!(s, Save::Checking)) {
+                    self.saves.remove(&id);
                 }
             }
             Event::Indexed(index) => self.index = Some(index),
@@ -550,6 +649,9 @@ impl App {
         };
         let duration = pcm.duration();
         now.load = Load::Ready { duration };
+        if let Some(listed) = self.results.iter_mut().find(|s| s.id == now.song.id) {
+            listed.duration = Some(duration.round() as u32);
+        }
         if let Some(player) = &mut self.player {
             if let Err(e) = player.load(&pcm) {
                 now.load = Load::Failed(e);
@@ -586,18 +688,39 @@ impl App {
         });
     }
 
+    /// Opens a result in the player. With download-on-Enter on, the song is
+    /// saved to the library first and played from there; an explicit song
+    /// needs a second Enter before it is saved.
     fn open(&mut self, index: usize) {
         let Some(song) = self.results.get(index).cloned() else { return };
+        let busy = self.save_state(&song.id).is_some_and(Save::busy);
+        let save = self.config.download_on_enter && !busy;
+        if save && song.explicit && self.in_library(&song).is_none() && self.pending_explicit.as_deref() != Some(song.id.as_str()) {
+            self.pending_explicit = Some(song.id.clone());
+            return;
+        }
+        self.pending_explicit = None;
+        if save {
+            self.saves.insert(song.id.clone(), (song.title.clone(), Save::Checking));
+        }
         self.session += 1;
         let session = self.session;
+        self.live_session.store(session, Ordering::Relaxed);
         self.now = Some(NowPlaying {
             song: song.clone(),
-            load: Load::Downloading { done: 0, total: None },
+            load: if save { Load::Saving } else { Load::Downloading { done: 0, total: None } },
             lyrics: LyricsState::Loading,
             local: None,
         });
         self.screen = Screen::Player;
-        let (client, tx, staging, root) = (self.client.clone(), self.tx.clone(), self.staging(), self.config.library.clone());
+        let (client, tx, staging, root, downloads, live) = (
+            self.client.clone(),
+            self.tx.clone(),
+            self.staging(),
+            self.config.library.clone(),
+            self.config.downloads(),
+            self.live_session.clone(),
+        );
         thread::spawn(move || {
             let mut song = song;
             if client.details(&mut song).is_ok() {
@@ -606,10 +729,34 @@ impl App {
             // A fresh scan, so songs saved during this session count too. If the
             // local copy cannot be decoded, Deezer is still the fallback.
             if let Some(path) = Index::scan(&root).find(&song).map(PathBuf::from) {
+                if save {
+                    let _ = tx.send(Event::SaveDropped { id: song.id.clone() });
+                }
                 let _ = tx.send(Event::PlayingLocal { session, path: path.clone() });
                 if let Ok(pcm) = audio::decode(&path) {
                     let _ = tx.send(Event::Loaded { session, result: Ok(pcm) });
                     return;
+                }
+            } else if save {
+                let send = |state: Save| {
+                    let _ = tx.send(Event::SaveState { id: song.id.clone(), state });
+                };
+                match save_song(&client, &song, &staging, &downloads, &send) {
+                    Ok(path) => {
+                        send(Save::Saved(path.clone()));
+                        if live.load(Ordering::Relaxed) == session {
+                            let _ = tx.send(Event::PlayingLocal { session, path: path.clone() });
+                            let _ = tx.send(Event::Loaded { session, result: audio::decode(&path) });
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        let rejected = e.starts_with(ARL_REJECTED);
+                        send(Save::Failed(e));
+                        if rejected || live.load(Ordering::Relaxed) != session {
+                            return;
+                        }
+                    }
                 }
             }
             let progress_tx = tx.clone();
@@ -635,6 +782,7 @@ impl App {
             player.stop();
         }
         self.session += 1;
+        self.live_session.store(self.session, Ordering::Relaxed);
         self.now = None;
         self.screen = Screen::Search;
         self.rescan();
@@ -671,17 +819,20 @@ impl App {
                 send(Save::Exists(existing.to_path_buf()));
                 return;
             }
-            let audio = match client.audio(&song.id, false, |done, total| send(Save::Downloading { done, total })) {
-                Ok(audio) => audio,
-                Err(e) => return send(Save::Failed(e)),
-            };
-            send(Save::Converting);
-            let cover = client.cover(&song);
-            match library::save(audio, &song, cover, &staging, &downloads) {
+            match save_song(&client, &song, &staging, &downloads, &send) {
                 Ok(path) => send(Save::Saved(path)),
                 Err(e) => send(Save::Failed(e)),
             }
         });
+    }
+
+    /// Where the open song sits on disk: just saved, already owned, or played from the library.
+    pub fn song_path(&self) -> Option<PathBuf> {
+        let now = self.now.as_ref()?;
+        match self.save_state(&now.song.id) {
+            Some(Save::Saved(path) | Save::Exists(path)) => Some(path.clone()),
+            _ => now.local.clone().or_else(|| self.in_library(&now.song)),
+        }
     }
 
     pub fn save_state(&self, id: &str) -> Option<&Save> {
@@ -695,6 +846,9 @@ impl App {
         }
         if self.update.is_some() {
             return self.on_update_key(key);
+        }
+        if self.ffmpeg_prompt {
+            return self.on_ffmpeg_key(key);
         }
         match self.screen {
             Screen::Setup => self.on_setup_key(key),
@@ -753,6 +907,9 @@ impl App {
     }
 
     fn on_search_key(&mut self, key: KeyEvent) {
+        if !matches!(key.code, KeyCode::Enter | KeyCode::Char('1'..='9')) {
+            self.pending_explicit = None;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.search_serial += 1;
@@ -804,8 +961,8 @@ impl App {
             }
             KeyCode::Char('d' | 'D') => self.download(),
             KeyCode::Char('o' | 'O') => {
-                if let Some(Save::Saved(path) | Save::Exists(path)) = self.now.as_ref().and_then(|n| self.save_state(&n.song.id)) {
-                    library::reveal(path);
+                if let Some(path) = self.song_path() {
+                    library::reveal(&path);
                 }
             }
             KeyCode::Up | KeyCode::Char('+' | '=') => self.volume(0.05),
@@ -828,4 +985,13 @@ impl App {
             player.seek_by(delta);
         }
     }
+}
+
+/// The best format the account allows, saved as a Featfix-named MP3 with tags
+/// and cover. Reports progress through `send` and returns the final path.
+fn save_song(client: &Client, song: &Song, staging: &Path, downloads: &Path, send: &dyn Fn(Save)) -> Result<PathBuf, String> {
+    let audio = client.audio(&song.id, false, |done, total| send(Save::Downloading { done, total }))?;
+    send(Save::Converting);
+    let cover = client.cover(song);
+    library::save(audio, song, cover, staging, downloads)
 }

@@ -33,6 +33,8 @@ pub struct Song {
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub cover_url: Option<String>,
+    /// Length in seconds as Deezer lists it.
+    pub duration: Option<u32>,
 }
 
 impl Song {
@@ -111,6 +113,37 @@ fn text(value: &Value) -> Option<String> {
     }
 }
 
+fn seconds(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+}
+
+fn parse_search(body: &Value) -> Vec<Song> {
+    let mut songs: Vec<Song> = Vec::new();
+    for item in body.get("data").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(id), Some(title), Some(artist)) = (text(&item["id"]), text(&item["title"]), text(&item["artist"]["name"]))
+        else {
+            continue;
+        };
+        let explicit = item["explicit_lyrics"].as_bool().unwrap_or(false);
+        // The same recording often appears on several albums; keep the first.
+        let duplicate = songs.iter().any(|s| {
+            s.explicit == explicit && s.title.eq_ignore_ascii_case(&title) && s.main_artist().eq_ignore_ascii_case(&artist)
+        });
+        if !duplicate {
+            songs.push(Song {
+                id,
+                title,
+                artists: vec![artist],
+                explicit,
+                isrc: text(&item["isrc"]),
+                duration: seconds(&item["duration"]),
+                ..Song::default()
+            });
+        }
+    }
+    songs
+}
+
 fn gw_failed(error: &Value) -> bool {
     match error {
         Value::Array(items) => !items.is_empty(),
@@ -144,23 +177,7 @@ impl Client {
 
     pub fn search(&self, query: &str) -> Result<Vec<Song>, String> {
         let body = self.public("https://api.deezer.com/search", &[("q", query), ("limit", "25")])?;
-        let mut songs: Vec<Song> = Vec::new();
-        for item in body.get("data").and_then(Value::as_array).into_iter().flatten() {
-            let (Some(id), Some(title), Some(artist)) =
-                (text(&item["id"]), text(&item["title"]), text(&item["artist"]["name"]))
-            else {
-                continue;
-            };
-            let explicit = item["explicit_lyrics"].as_bool().unwrap_or(false);
-            // The same recording often appears on several albums; keep the first.
-            let duplicate = songs.iter().any(|s| {
-                s.explicit == explicit && s.title.eq_ignore_ascii_case(&title) && s.main_artist().eq_ignore_ascii_case(&artist)
-            });
-            if !duplicate {
-                songs.push(Song { id, title, artists: vec![artist], explicit, ..Song::default() });
-            }
-        }
-        Ok(songs)
+        Ok(parse_search(&body))
     }
 
     /// Adds what the search results leave out: the ISRC (used by the lyric
@@ -174,6 +191,7 @@ impl Client {
         song.track_number = body["track_position"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
         song.disc_number = body["disk_number"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
         song.cover_url = text(&album["cover_xl"]).or_else(|| text(&album["cover_big"]));
+        song.duration = seconds(&body["duration"]).or(song.duration);
         let mut artists: Vec<String> = Vec::new();
         for name in body["contributors"].as_array().into_iter().flatten().filter_map(|c| text(&c["name"])) {
             if !artists.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
@@ -409,6 +427,19 @@ mod tests {
             ..Song::default()
         };
         assert_eq!(song.fixed(), ("SEGA SOUND TEAM".into(), "WITH ME (Feat. Jun Senoue, Emma & Tinna)".into()));
+    }
+
+    #[test]
+    fn search_keeps_duration_and_drops_duplicates() {
+        let body = json!({ "data": [
+            { "id": 916424, "title": "Without Me", "duration": 290, "isrc": "USIR10211038", "explicit_lyrics": true, "artist": { "name": "Eminem" } },
+            { "id": 1, "title": "without me", "duration": 291, "explicit_lyrics": true, "artist": { "name": "EMINEM" } },
+            { "id": 2, "title": "Without Me", "duration": 0, "explicit_lyrics": false, "artist": { "name": "Eminem" } },
+        ]});
+        let songs = parse_search(&body);
+        assert_eq!(songs.len(), 2);
+        assert_eq!((songs[0].id.as_str(), songs[0].duration, songs[0].isrc.as_deref()), ("916424", Some(290), Some("USIR10211038")));
+        assert_eq!(songs[1].duration, None);
     }
 
     /// The key and ciphertext ends come from Python's `cryptography`

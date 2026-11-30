@@ -5,7 +5,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::api::Song;
-use crate::app::{App, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState};
+use crate::app::{
+    App, FfmpegState, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState,
+};
+use crate::ffmpeg::{self, Source};
 use crate::lyrics::Lyrics;
 use crate::update;
 
@@ -24,9 +27,61 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Screen::Search => draw_search(frame, app),
         Screen::Player => draw_player(frame, app),
     }
+    if app.ffmpeg_prompt {
+        draw_ffmpeg_prompt(frame, app);
+    }
     if let Some(prompt) = &app.update {
         draw_update(frame, prompt);
     }
+}
+
+fn draw_ffmpeg_prompt(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(76);
+    let [_, column, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
+    let [_, popup, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(10.min(area.height)), Constraint::Fill(1)]).areas(column);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(panel("ffmpeg is missing"), popup);
+    let inner = popup.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let [text, _, action, help] =
+        Layout::vertical([Constraint::Length(4), Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from("Songs are decoded and converted with ffmpeg, and it was not found."),
+            Line::from(Span::styled(
+                format!("Download a private copy (about 120 MB) to {}? No admin rights or PATH changes.", ffmpeg::private_path().display()),
+                Style::new().fg(MUTED),
+            )),
+        ])
+        .wrap(Wrap { trim: true }),
+        text,
+    );
+    let help_line = match &app.ffmpeg {
+        FfmpegState::Installing { done, total } => {
+            let ratio = total.filter(|t| *t > 0).map_or(0.0, |t| *done as f64 / t as f64);
+            let label = format!("Downloading {}", progress_text(*done, *total));
+            frame.render_widget(Paragraph::new(progress_bar(action.width, ratio, &label)), action);
+            Span::styled("Esc hides this; the download keeps going (see F2).", Style::new().fg(MUTED))
+        }
+        FfmpegState::Failed(e) => {
+            frame.render_widget(Paragraph::new(Span::styled(format!("✗ {e}"), Style::new().fg(DIRTY))).alignment(Alignment::Center), action);
+            Span::styled("I try again  ·  Esc not now", Style::new().fg(MUTED))
+        }
+        _ => {
+            let [_, install, _, later, _] = Layout::horizontal([
+                Constraint::Fill(1),
+                Constraint::Length(14),
+                Constraint::Length(2),
+                Constraint::Length(11),
+                Constraint::Fill(1),
+            ])
+            .areas(action);
+            frame.render_widget(button("Download", true), install);
+            frame.render_widget(button("Not now", false), later);
+            Span::styled("I download  ·  Esc not now  ·  later from F2 in search", Style::new().fg(MUTED))
+        }
+    };
+    frame.render_widget(Paragraph::new(help_line).alignment(Alignment::Center), help);
 }
 
 fn draw_update(frame: &mut Frame, prompt: &UpdatePrompt) {
@@ -173,16 +228,36 @@ fn save_line(state: &Save) -> Line<'static> {
         Save::Downloading { done, total } => Line::from(Span::styled(format!("Downloading {}", progress_text(*done, *total)), Style::new().fg(ACCENT))),
         Save::Converting => Line::from(Span::styled("Saving as MP3 and running Featfix…", Style::new().fg(ACCENT))),
         Save::Saved(path) => Line::from(vec![
-            Span::styled("✓ Saved ", Style::new().fg(CLEAN).bold()),
-            Span::raw(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+            Span::styled("✓ Saved to ", Style::new().fg(CLEAN).bold()),
+            Span::raw(path.display().to_string()),
             Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
         ]),
         Save::Exists(path) => Line::from(vec![
             Span::styled("Already in your library: ", Style::new().fg(OWNED).bold()),
             Span::raw(path.display().to_string()),
+            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
         ]),
         Save::Failed(e) => Line::from(Span::styled(format!("✗ Download failed: {e}"), Style::new().fg(DIRTY))),
     }
+}
+
+/// Cuts `text` to `width` columns, ending in an ellipsis when it was longer.
+fn fit(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn draw_search(frame: &mut Frame, app: &App) {
@@ -214,20 +289,27 @@ fn draw_search(frame: &mut Frame, app: &App) {
         input,
     );
 
+    // Inside the borders, minus the column List keeps for the highlight symbol.
+    let row_width = results.width.saturating_sub(3) as usize;
     let items: Vec<ListItem> = app
         .results
         .iter()
         .enumerate()
         .map(|(i, song)| {
-            let mut first = vec![
-                Span::styled(format!(" {} ", i + 1), Style::new().fg(MUTED)),
-                rating_badge(song),
-                Span::raw(" "),
-                Span::styled(song.title.clone(), Style::new().bold()),
-            ];
+            let length = song.duration.map(|d| clock(d as f64)).unwrap_or_default();
+            let mut first = vec![Span::styled(format!(" {} ", i + 1), Style::new().fg(MUTED)), rating_badge(song), Span::raw(" ")];
+            let mut owned = Vec::new();
             if app.in_library(song).is_some() {
-                first.push(Span::raw("  "));
-                first.push(badge("IN LIBRARY", OWNED));
+                owned.push(Span::raw("  "));
+                owned.push(badge("IN LIBRARY", OWNED));
+            }
+            let fixed = Line::from(first.clone()).width() + Line::from(owned.clone()).width() + length.len() + 3;
+            first.push(Span::styled(fit(&song.title, row_width.saturating_sub(fixed).max(8)), Style::new().bold()));
+            first.extend(owned);
+            if !length.is_empty() {
+                let used = Line::from(first.clone()).width() + length.len() + 1;
+                first.push(Span::raw(" ".repeat(row_width.saturating_sub(used).max(2))));
+                first.push(Span::styled(length, Style::new().fg(MUTED)));
             }
             let second = vec![Span::raw("     "), Span::styled(song.artist_line(), Style::new().fg(MUTED))];
             let item = ListItem::new(vec![Line::from(first), Line::from(second), Line::raw("")]);
@@ -242,7 +324,12 @@ fn draw_search(frame: &mut Frame, app: &App) {
     frame.render_stateful_widget(list, results, &mut state);
 
     let mut lines = Vec::new();
-    if let Some(notice) = &app.notice {
+    if app.pending_explicit.as_ref().is_some_and(|id| app.results.get(app.selected).is_some_and(|s| &s.id == id)) {
+        lines.push(Line::from(vec![
+            badge("EXPLICIT", DIRTY),
+            Span::styled(" This is the dirty version. Press Enter again to download it anyway.", Style::new().fg(DIRTY).bold()),
+        ]));
+    } else if let Some(notice) = &app.notice {
         lines.push(Line::from(Span::styled(notice.clone(), Style::new().fg(DIRTY))));
     } else if let Some(info) = &app.info {
         lines.push(Line::from(Span::styled(info.clone(), Style::new().fg(CLEAN))));
@@ -261,8 +348,9 @@ fn draw_search(frame: &mut Frame, app: &App) {
     if !active.is_empty() {
         lines.push(Line::from(Span::styled(active.join("   "), Style::new().fg(ACCENT))));
     }
+    let play = if app.config.download_on_enter { "save & play" } else { "play" };
     lines.push(Line::from(Span::styled(
-        "Enter search / play  ·  ↑↓ select  ·  1-5 play  ·  Esc clear  ·  F2 settings  ·  Ctrl+C quit",
+        format!("Enter search / {play}  ·  ↑↓ select  ·  1-5 {play}  ·  Esc clear  ·  F2 settings  ·  Ctrl+C quit"),
         Style::new().fg(MUTED),
     )));
     let start = lines.len().saturating_sub(3);
@@ -278,6 +366,8 @@ pub struct SetupLayout {
     pub arl_hint: Rect,
     pub library: Rect,
     pub library_hint: Rect,
+    pub download_on_enter: Rect,
+    pub ffmpeg: Rect,
     pub save: Rect,
     pub cancel: Rect,
     pub message: Rect,
@@ -289,7 +379,7 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
     let [_, column, _] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
     let [_, panel, help, _] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(16), Constraint::Length(1), Constraint::Fill(1)])
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(19), Constraint::Length(1), Constraint::Fill(1)])
             .areas(column);
     let inner = panel.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
     let row = |offset: u16, height: u16| {
@@ -299,7 +389,7 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
     let arl = row(1, 3);
     let reveal_width = 10.min(arl.width);
     let reveal = Rect::new(arl.right().saturating_sub(reveal_width + 1), arl.y, reveal_width, arl.height.min(1));
-    let buttons = row(11, 1);
+    let buttons = row(14, 1);
     let [_, save, _, cancel, _] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(10),
@@ -315,9 +405,11 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
         arl_hint: row(4, 1),
         library: row(6, 3),
         library_hint: row(9, 1),
+        download_on_enter: row(11, 1),
+        ffmpeg: row(12, 1),
         save,
         cancel,
-        message: row(13, 1),
+        message: row(16, 1),
         help,
     }
 }
@@ -398,6 +490,35 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         layout.library_hint,
     );
 
+    let marker = |field: Field| Span::styled(if focus == field { "› " } else { "  " }, Style::new().fg(ACCENT).bold());
+    let label = |field: Field, text: &'static str| {
+        Span::styled(text, if focus == field { Style::new().fg(ACCENT).bold() } else { Style::new().fg(Color::White) })
+    };
+    let switch = if setup.download_on_enter { badge("ON", CLEAN) } else { Span::styled(" OFF ", Style::new().fg(Color::White).bg(TRACK)) };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            marker(Field::DownloadOnEnter),
+            label(Field::DownloadOnEnter, "Download on Enter  "),
+            switch,
+            Span::styled("  save the song first, then play it from the library", Style::new().fg(MUTED)),
+        ])),
+        layout.download_on_enter,
+    );
+    let ffmpeg_status = match &app.ffmpeg {
+        FfmpegState::Checking => Span::styled("checking…", Style::new().fg(MUTED)),
+        FfmpegState::Found(Source::Private) => Span::styled("✓ installed by this app", Style::new().fg(CLEAN)),
+        FfmpegState::Found(Source::System) => Span::styled("✓ found on this PC", Style::new().fg(CLEAN)),
+        FfmpegState::Missing => Span::styled("✗ missing · Enter to download (about 120 MB)", Style::new().fg(DIRTY)),
+        FfmpegState::Installing { done, total } => {
+            Span::styled(format!("downloading {}", progress_text(*done, *total)), Style::new().fg(ACCENT))
+        }
+        FfmpegState::Failed(e) => Span::styled(format!("✗ {e} · Enter to retry"), Style::new().fg(DIRTY)),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![marker(Field::Ffmpeg), label(Field::Ffmpeg, "ffmpeg             "), ffmpeg_status])),
+        layout.ffmpeg,
+    );
+
     frame.render_widget(button("Save", focus == Field::Save), layout.save);
     let cancel = if app.config.complete() { "Cancel" } else { "Quit" };
     frame.render_widget(button(cancel, focus == Field::Cancel), layout.cancel);
@@ -416,7 +537,7 @@ fn draw_setup(frame: &mut Frame, app: &App) {
     let escape = if app.config.complete() { "Esc cancel" } else { "Esc quit" };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            format!("Tab next  ·  Enter browse / save  ·  Ctrl+R show ARL  ·  Ctrl+S save  ·  {escape}"),
+            format!("Tab next  ·  Enter select  ·  Ctrl+R show ARL  ·  Ctrl+S save  ·  {escape}"),
             Style::new().fg(MUTED),
         ))
         .alignment(Alignment::Center),
@@ -456,6 +577,14 @@ fn draw_player(frame: &mut Frame, app: &App) {
 
     let position = app.player.as_ref().map_or(0.0, |p| p.position());
     let (ratio, label) = match &now.load {
+        Load::Saving => match app.save_state(&now.song.id) {
+            Some(Save::Downloading { done, total }) => (
+                total.filter(|t| *t > 0).map_or(0.0, |t| *done as f64 / t as f64).clamp(0.0, 1.0),
+                format!("Saving to your library {}", progress_text(*done, *total)),
+            ),
+            Some(Save::Converting) => (1.0, "Saving as MP3…".into()),
+            _ => (0.0, "Checking your library…".into()),
+        },
         Load::Ready { duration } => ((position / duration).clamp(0.0, 1.0), format!("{} / {}", clock(position), clock(*duration))),
         Load::Downloading { done, total } => (
             total.filter(|t| *t > 0).map_or(0.0, |t| *done as f64 / t as f64).clamp(0.0, 1.0),
@@ -493,13 +622,18 @@ fn draw_player(frame: &mut Frame, app: &App) {
         let kind = if lyrics.word_synced { "word-synced" } else { "line-synced" };
         first.push(Span::styled(format!("    lyrics: {kind} · {}", lyrics.source), Style::new().fg(FAINT)));
     }
-    let second = match app.save_state(&now.song.id) {
-        Some(save) => save_line(save),
-        None => Line::raw(""),
+    let second = match (app.save_state(&now.song.id), &now.local) {
+        (Some(save), _) => save_line(save),
+        (None, Some(path)) => Line::from(vec![
+            Span::styled("In your library: ", Style::new().fg(OWNED).bold()),
+            Span::raw(path.display().to_string()),
+            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
+        ]),
+        (None, None) => Line::raw(""),
     };
     frame.render_widget(Paragraph::new(vec![Line::from(first), second]).alignment(Alignment::Center), status);
 
-    let save_key = if app.in_library(&now.song).is_some() { "D show in Explorer" } else { "D download" };
+    let save_key = if app.song_path().is_some() { "O show in Explorer" } else { "D download" };
     frame.render_widget(
         Paragraph::new(Span::styled(
             format!("Space play/pause  ·  {save_key}  ·  ↑↓ volume  ·  ←→ seek 5s  ·  Esc back to search"),

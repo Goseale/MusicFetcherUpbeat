@@ -84,7 +84,7 @@ pub fn extension_for(mime: &str) -> &'static str {
 
 fn convert_to_mp3(input: &Path, output: &Path) -> Result<(), String> {
     let run = |with_cover: bool| {
-        let mut cmd = command("ffmpeg");
+        let mut cmd = command(crate::ffmpeg::program());
         cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(input).args(["-map", "0:a:0"]);
         if with_cover {
             cmd.args(["-map", "0:v:0?", "-c:v", "copy", "-disposition:v:0", "attached_pic"]);
@@ -92,7 +92,7 @@ fn convert_to_mp3(input: &Path, output: &Path) -> Result<(), String> {
         cmd.args(["-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"])
             .arg(output)
             .output()
-            .map_err(|e| format!("ffmpeg is not available ({e})"))
+            .map_err(crate::ffmpeg::start_error)
     };
     let first = run(true)?;
     if first.status.success() {

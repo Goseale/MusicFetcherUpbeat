@@ -336,8 +336,9 @@ fn draw_search(frame: &mut Frame, app: &App) {
     }
     let active: Vec<String> = app
         .saves
-        .values()
-        .filter_map(|(title, state)| match state {
+        .iter()
+        .filter(|(id, _)| app.save_visible(id))
+        .filter_map(|(_, (title, state))| match state {
             Save::Downloading { done, total } => Some(format!("{title}: {}", progress_text(*done, *total))),
             Save::Checking | Save::Converting => Some(format!("{title}: saving…")),
             Save::Saved(_) => Some(format!("{title}: saved ✓")),

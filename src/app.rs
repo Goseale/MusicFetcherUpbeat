@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
@@ -19,6 +20,8 @@ use crate::update::{self, Update};
 use crate::{picker, ui};
 
 pub const RESULT_COUNT: usize = 5;
+/// How long a status message stays in the search footer.
+const NOTICE_TIME: Duration = Duration::from_secs(8);
 
 pub enum Screen {
     Setup,
@@ -178,6 +181,9 @@ pub struct App {
     search_serial: u64,
     pub notice: Option<String>,
     pub info: Option<String>,
+    info_since: Instant,
+    /// When each save finished, so the search footer can drop it after a while.
+    finished: HashMap<String, Instant>,
     pub setup: Setup,
     pub index: Option<Index>,
     pub now: Option<NowPlaying>,
@@ -223,6 +229,8 @@ impl App {
             search_serial: 0,
             notice: None,
             info: None,
+            info_since: Instant::now(),
+            finished: HashMap::new(),
             setup: Setup::default(),
             index: None,
             now: None,
@@ -343,7 +351,7 @@ impl App {
         self.index = None;
         self.rescan();
         let quality = if account.high_quality { "Songs save at 320 kbps." } else { "Free account: songs save at 128 kbps." };
-        self.info = Some(format!("Signed in to Deezer as {}. {quality}", account.name));
+        self.show_info(format!("Signed in to Deezer as {}. {quality}", account.name));
         self.notice = None;
         self.screen = Screen::Search;
     }
@@ -470,6 +478,22 @@ impl App {
         self.index.as_ref()?.find(song).map(PathBuf::from)
     }
 
+    fn show_info(&mut self, text: String) {
+        self.info = Some(text);
+        self.info_since = Instant::now();
+    }
+
+    /// Whether a finished save still shows in the search footer.
+    pub fn save_visible(&self, id: &str) -> bool {
+        self.finished.get(id).is_none_or(|at| at.elapsed() < NOTICE_TIME)
+    }
+
+    fn expire_notices(&mut self) {
+        if self.info.is_some() && self.info_since.elapsed() >= NOTICE_TIME {
+            self.info = None;
+        }
+    }
+
     /// Downloads a private ffmpeg unless one is found or already downloading.
     fn install_ffmpeg(&mut self) {
         if matches!(self.ffmpeg, FfmpegState::Checking | FfmpegState::Found(_) | FfmpegState::Installing { .. }) {
@@ -498,6 +522,7 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             self.on_event(event);
         }
+        self.expire_notices();
     }
 
     fn on_event(&mut self, event: Event) {
@@ -573,7 +598,7 @@ impl App {
             Event::FfmpegInstalled(Ok(_)) => {
                 self.ffmpeg = FfmpegState::Found(Source::Private);
                 self.ffmpeg_prompt = false;
-                self.info = Some("ffmpeg is installed. Songs can play now.".into());
+                self.show_info("ffmpeg is installed. Songs can play now.".into());
             }
             Event::FfmpegInstalled(Err(e)) => self.ffmpeg = FfmpegState::Failed(e),
             Event::SaveDropped { id } => {
@@ -616,6 +641,11 @@ impl App {
                     self.rescan();
                 }
                 let rejected = matches!(&state, Save::Failed(e) if e.starts_with(ARL_REJECTED));
+                if state.busy() {
+                    self.finished.remove(&id);
+                } else {
+                    self.finished.insert(id.clone(), Instant::now());
+                }
                 if let Some(entry) = self.saves.get_mut(&id) {
                     entry.1 = state;
                 }

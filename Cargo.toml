@@ -1,6 +1,6 @@
 [package]
 name = "music-fetcher-upbeat"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "TUI that searches Deezer, previews songs with synced lyrics and saves Featfix-named MP3s with your own ARL"
 

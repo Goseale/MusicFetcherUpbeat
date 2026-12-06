@@ -20,6 +20,10 @@ const MUTED: Color = Color::Rgb(115, 115, 130);
 const FAINT: Color = Color::Rgb(70, 70, 82);
 const TRACK: Color = Color::Rgb(38, 38, 46);
 const SELECTED: Color = Color::Rgb(30, 41, 59);
+/// Explicit words: yellow until the song reaches them, red after.
+const SWEAR_AHEAD: Color = Color::Rgb(250, 204, 21);
+const SWEAR_SUNG: Color = DIRTY;
+const SWEAR_PAST: Color = Color::Rgb(150, 55, 55);
 
 pub fn draw(frame: &mut Frame, app: &App) {
     match app.screen {
@@ -179,25 +183,37 @@ fn rating_badge(song: &Song) -> Span<'static> {
 
 /// A progress bar whose label switches to dark text over the filled part.
 fn progress_bar(width: u16, ratio: f64, label: &str) -> Line<'static> {
+    marked_progress_bar(width, ratio, label, &[])
+}
+
+/// A progress bar with the cells in `marks` painted red.
+fn marked_progress_bar(width: u16, ratio: f64, label: &str, marks: &[usize]) -> Line<'static> {
     let width = width as usize;
     let filled = ((ratio.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let label: Vec<char> = label.chars().collect();
     let start = width.saturating_sub(label.len()) / 2;
     let on_fill = Style::new().fg(Color::Rgb(15, 23, 42)).bg(ACCENT).bold();
     let on_track = Style::new().fg(Color::White).bg(TRACK).bold();
+    let on_mark = Style::new().fg(Color::White).bg(DIRTY).bold();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut run = String::new();
-    let mut run_filled = true;
+    let mut run_style = on_fill;
     for x in 0..width {
-        let is_filled = x < filled;
-        if is_filled != run_filled && !run.is_empty() {
-            spans.push(Span::styled(std::mem::take(&mut run), if run_filled { on_fill } else { on_track }));
+        let style = if marks.contains(&x) {
+            on_mark
+        } else if x < filled {
+            on_fill
+        } else {
+            on_track
+        };
+        if style != run_style && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), run_style));
         }
-        run_filled = is_filled;
+        run_style = style;
         run.push(x.checked_sub(start).and_then(|i| label.get(i)).copied().unwrap_or(' '));
     }
     if !run.is_empty() {
-        spans.push(Span::styled(run, if run_filled { on_fill } else { on_track }));
+        spans.push(Span::styled(run, run_style));
     }
     Line::from(spans)
 }
@@ -596,7 +612,16 @@ fn draw_player(frame: &mut Frame, app: &App) {
         Load::Failed(_) => (0.0, "Unavailable".into()),
     };
     let bar = progress.inner(ratatui::layout::Margin { horizontal: 2, vertical: 0 });
-    frame.render_widget(Paragraph::new(progress_bar(bar.width, ratio, &label)), bar);
+    let marks: Vec<usize> = match (&now.load, &now.lyrics) {
+        (Load::Ready { duration }, LyricsState::Found(lyrics)) if now.song.explicit && *duration > 0.0 => lyrics
+            .explicit_times
+            .iter()
+            .map(|t| ((t - lyrics.offset()).max(0.0) / duration * bar.width as f64) as usize)
+            .filter(|&x| x < bar.width as usize)
+            .collect(),
+        _ => Vec::new(),
+    };
+    frame.render_widget(Paragraph::new(marked_progress_bar(bar.width, ratio, &label, &marks)), bar);
 
     let state = match (&now.load, &app.player) {
         (Load::Failed(e), _) => Span::styled(format!("✗ {e}"), Style::new().fg(DIRTY)),
@@ -660,7 +685,7 @@ fn draw_lyrics(frame: &mut Frame, app: &App, now: &NowPlaying, area: Rect) {
     let mut text: Vec<Line> = vec![Line::raw(""); half];
     let mut before = 0usize;
     for index in 0..lyrics.lines.len() {
-        let rendered = render_line(lyrics, index, current, time);
+        let rendered = render_line(lyrics, index, current, time, now.song.explicit);
         let height = rendered.width().div_ceil(width).max(1) + 1;
         if current.is_some_and(|c| index < c) {
             before += height;
@@ -680,8 +705,29 @@ fn centered_note(frame: &mut Frame, area: Rect, note: &str) {
     frame.render_widget(Paragraph::new(Span::styled(note.to_string(), Style::new().fg(MUTED))).alignment(Alignment::Center), middle);
 }
 
-fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64) -> Line<'static> {
+/// Pushes `chars` as spans, using `marked` for the chars inside `ranges`;
+/// `offset` is the index of the first char within the text the ranges refer to.
+fn push_marked(spans: &mut Vec<Span<'static>>, chars: &[char], offset: usize, base: Style, marked: Style, ranges: &[(usize, usize)]) {
+    let mut run = String::new();
+    let mut run_marked = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let at = offset + i;
+        let is_marked = ranges.iter().any(|&(start, end)| (start..end).contains(&at));
+        if is_marked != run_marked && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), if run_marked { marked } else { base }));
+        }
+        run_marked = is_marked;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_marked { marked } else { base }));
+    }
+}
+
+fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64, explicit: bool) -> Line<'static> {
     let line = &lyrics.lines[index];
+    let no_ranges: &[(usize, usize)] = &[];
+    let line_ranges = if explicit { line.explicit.as_slice() } else { no_ranges };
     let is_current = current == Some(index);
     let past = current.is_some_and(|c| index < c);
     let dim = Style::new().fg(if past { FAINT } else { MUTED });
@@ -695,17 +741,23 @@ fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64)
         };
         return Line::from(Span::styled(notes, if is_current { Style::new().fg(ACCENT).bold() } else { dim }));
     }
+    let chars: Vec<char> = line.text.chars().collect();
+    let mut spans = Vec::new();
     if !is_current {
-        return Line::from(Span::styled(line.text.clone(), dim));
+        let swear = Style::new().fg(if past { SWEAR_PAST } else { SWEAR_AHEAD });
+        push_marked(&mut spans, &chars, 0, dim, swear, line_ranges);
+        return Line::from(spans);
     }
     if !lyrics.word_synced || line.words.is_empty() {
-        return Line::from(Span::styled(line.text.clone(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+        let lit = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        push_marked(&mut spans, &chars, 0, lit, lit.fg(SWEAR_SUNG), line_ranges);
+        return Line::from(spans);
     }
 
     let sung = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     let unsung = Style::new().fg(Color::Rgb(200, 200, 210));
-    let mut spans = Vec::new();
     for word in &line.words {
+        let ranges = if explicit { word.explicit.as_slice() } else { no_ranges };
         let mut sung_style = sung;
         let mut unsung_style = unsung;
         if word.background {
@@ -717,13 +769,8 @@ fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64)
         let chars: Vec<char> = trimmed.chars().collect();
         let lit = (progress * chars.len() as f64).ceil() as usize;
         let lit = if time < word.time { 0 } else { lit.min(chars.len()) };
-        let (head, tail): (String, String) = (chars[..lit].iter().collect(), chars[lit..].iter().collect());
-        if !head.is_empty() {
-            spans.push(Span::styled(head, sung_style));
-        }
-        if !tail.is_empty() {
-            spans.push(Span::styled(tail, unsung_style));
-        }
+        push_marked(&mut spans, &chars[..lit], 0, sung_style, sung_style.fg(SWEAR_SUNG), ranges);
+        push_marked(&mut spans, &chars[lit..], lit, unsung_style, unsung_style.fg(SWEAR_AHEAD).add_modifier(Modifier::BOLD), ranges);
         let trailing = &word.text[trimmed.len()..];
         if !trailing.is_empty() {
             spans.push(Span::raw(trailing.to_string()));

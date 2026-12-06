@@ -17,6 +17,8 @@ pub struct Word {
     pub time: f64,
     pub duration: f64,
     pub background: bool,
+    /// Char ranges of `text` that belong to an explicit word.
+    pub explicit: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ pub struct Line {
     pub text: String,
     pub words: Vec<Word>,
     pub instrumental: bool,
+    /// Char ranges of `text` that are explicit words.
+    pub explicit: Vec<(usize, usize)>,
 }
 
 impl Line {
@@ -39,9 +43,16 @@ pub struct Lyrics {
     pub lines: Vec<Line>,
     pub word_synced: bool,
     pub source: &'static str,
+    /// Lyric-clock times where an explicit word starts.
+    pub explicit_times: Vec<f64>,
 }
 
 impl Lyrics {
+    fn new(mut lines: Vec<Line>, word_synced: bool, source: &'static str) -> Self {
+        let explicit_times = mark_explicit(&mut lines);
+        Lyrics { lines, word_synced, source, explicit_times }
+    }
+
     pub fn offset(&self) -> f64 {
         if self.word_synced { WORD_SYNC_OFFSET } else { LINE_SYNC_OFFSET }
     }
@@ -207,7 +218,7 @@ fn fetch_lrclib(agent: &ureq::Agent, query: &Query) -> Option<Lyrics> {
         tracks.into_iter().next()?.synced_lyrics
     })?;
     let lines = parse_lrc(&synced, query.duration);
-    (!lines.is_empty()).then_some(Lyrics { lines, word_synced: false, source: "LRCLIB" })
+    (!lines.is_empty()).then_some(Lyrics::new(lines, false, "LRCLIB"))
 }
 
 pub fn parse_lrc(lrc: &str, song_duration: f64) -> Vec<Line> {
@@ -226,7 +237,7 @@ pub fn parse_lrc(lrc: &str, song_duration: f64) -> Vec<Line> {
             continue;
         }
         for time in times {
-            lines.push(Line { time, duration: 0.0, text: text.to_string(), words: Vec::new(), instrumental: false });
+            lines.push(Line { time, duration: 0.0, text: text.to_string(), words: Vec::new(), instrumental: false, explicit: Vec::new() });
         }
     }
     finalize(lines, song_duration)
@@ -293,7 +304,7 @@ fn collect_words(node: roxmltree::Node, background: bool, begin: f64, end: f64, 
             continue;
         }
         let text = format!("{}{text}", std::mem::take(pending));
-        words.push(Word { text, time: start, duration: (stop - start).max(0.0), background: bg });
+        words.push(Word { text, time: start, duration: (stop - start).max(0.0), background: bg, explicit: Vec::new() });
     }
 }
 
@@ -318,7 +329,7 @@ pub fn parse_ttml(ttml: &str, song_duration: f64) -> Option<Lyrics> {
         }
         let time = begin.or_else(|| words.first().map(|w| w.time)).unwrap_or(0.0);
         let duration = end.or_else(|| words.last().map(|w| w.time + w.duration)).map_or(0.0, |e| (e - time).max(0.0));
-        lines.push(Line { time, duration, text, words, instrumental: false });
+        lines.push(Line { time, duration, text, words, instrumental: false, explicit: Vec::new() });
     }
     let lines = finalize(lines, song_duration);
     if lines.is_empty() {
@@ -329,7 +340,7 @@ pub fn parse_ttml(ttml: &str, song_duration: f64) -> Option<Lyrics> {
     if !word_synced {
         lines.iter_mut().for_each(|l| l.words.clear());
     }
-    Some(Lyrics { lines, word_synced, source: "BiniLyrics" })
+    Some(Lyrics::new(lines, word_synced, "BiniLyrics"))
 }
 
 fn is_note_only(text: &str) -> bool {
@@ -364,7 +375,7 @@ fn finalize(mut lines: Vec<Line>, song_duration: f64) -> Vec<Line> {
 }
 
 fn with_instrumental_gaps(lines: Vec<Line>, song_duration: f64) -> Vec<Line> {
-    let gap_line = |time: f64, duration: f64| Line { time, duration, text: String::new(), words: Vec::new(), instrumental: true };
+    let gap_line = |time: f64, duration: f64| Line { time, duration, text: String::new(), words: Vec::new(), instrumental: true, explicit: Vec::new() };
     let mut out = Vec::with_capacity(lines.len() + 4);
     let mut previous_end: Option<f64> = None;
     for line in lines {
@@ -382,6 +393,99 @@ fn with_instrumental_gaps(lines: Vec<Line>, song_duration: f64) -> Vec<Line> {
         }
     }
     out
+}
+
+/// Whole words that are explicit only on their own.
+const EXPLICIT_WORDS: &[&str] = &[
+    "ass", "asses", "badass", "dumbass", "jackass", "dick", "dicks", "dickhead", "cock", "cocks", "hoe", "hoes", "piss",
+    "pissed", "fag", "fags", "twat", "cum", "tits", "titties", "dildo", "wank", "wanker", "bollocks", "joder", "jodido",
+    "jodida", "culo", "culos", "polla", "puta", "putas", "puto", "putos", "putita", "perra", "perras", "zorra", "carajo",
+    "coño", "follar", "mamada", "culiao", "culiado", "culero", "culera",
+];
+/// Words that are explicit whatever follows them.
+const EXPLICIT_PREFIXES: &[&str] = &[
+    "nigg", "cunt", "pussy", "asshole", "bastard", "whore", "slut", "fagg", "goddamn", "cocksuck", "chinga", "pendej",
+    "cabron", "verga", "hijueput", "hijoput", "gilipoll", "maric", "mierd", "malparid",
+];
+/// Words that are explicit wherever they appear in a word (bullshit, clusterfuck).
+const EXPLICIT_PARTS: &[&str] = &["fuck", "shit", "bitch"];
+
+fn explicit_token(token: &str) -> bool {
+    let word: String = token
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’'))
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            other => other,
+        })
+        .collect();
+    if word.contains('*') {
+        // Censored spellings such as f*ck or n***a.
+        return word.chars().any(char::is_alphabetic);
+    }
+    EXPLICIT_WORDS.contains(&word.as_str())
+        || EXPLICIT_PREFIXES.iter().any(|p| word.starts_with(p))
+        || EXPLICIT_PARTS.iter().any(|p| word.contains(p))
+}
+
+/// Char ranges of the explicit words in `text`.
+pub fn explicit_ranges(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '*');
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !in_word(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && in_word(chars[i]) {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
+        if explicit_token(&token) {
+            ranges.push((start, i));
+        }
+    }
+    ranges
+}
+
+/// Marks explicit words on every line and word; returns when each one starts.
+/// Words are joined before matching, so a swear split into syllables is found.
+fn mark_explicit(lines: &mut [Line]) -> Vec<f64> {
+    let mut times = Vec::new();
+    for line in lines.iter_mut() {
+        line.explicit = explicit_ranges(&line.text);
+        if line.words.is_empty() {
+            let length = line.text.chars().count().max(1) as f64;
+            times.extend(line.explicit.iter().map(|&(start, _)| line.time + line.duration * start as f64 / length));
+            continue;
+        }
+        let joined: String = line.words.iter().map(|w| w.text.as_str()).collect();
+        let ranges = explicit_ranges(&joined);
+        let mut offset = 0;
+        for word in line.words.iter_mut() {
+            let length = word.text.chars().count();
+            let end = offset + length;
+            for &(start, stop) in &ranges {
+                if start < end && stop > offset {
+                    word.explicit.push((start.max(offset) - offset, stop.min(end) - offset));
+                }
+                if (offset..end).contains(&start) {
+                    times.push(word.time + word.duration * (start - offset) as f64 / length.max(1) as f64);
+                }
+            }
+            offset = end;
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times
 }
 
 #[cfg(test)]
@@ -410,12 +514,25 @@ mod tests {
     #[test]
     fn lrc_lines_and_current_index() {
         let lines = parse_lrc("[00:01.00]One\n[00:03.50][00:10.00]Two\n[00:05.00]♪\n", 12.0);
-        let lyrics = Lyrics { lines, word_synced: false, source: "test" };
+        let lyrics = Lyrics::new(lines, false, "test");
         assert_eq!(lyrics.lines.len(), 4);
         assert!(lyrics.lines[2].instrumental);
         assert_eq!(lyrics.current(0.5), None);
         assert_eq!(lyrics.current(4.0), Some(1));
         assert_eq!(lyrics.current(11.0), Some(3));
+    }
+
+    #[test]
+    fn explicit_words_across_syllables() {
+        assert_eq!(explicit_ranges("Class assassin, dumb ass, f*ck it"), [(21, 24), (26, 30)]);
+        assert!(explicit_ranges("Bullshit, MOTHERFUCKER, puta, cabrón").len() == 4);
+        let ttml = r#"<tt><body><div><p begin="0:01.000" end="0:03.000"><span begin="0:01.000" end="0:01.500">Oh </span><span begin="0:01.500" end="0:02.000">moth</span><span begin="0:02.000" end="0:02.500">erfuck</span><span begin="0:02.500" end="0:03.000">er</span></p></div></body></tt>"#;
+        let lyrics = parse_ttml(ttml, 10.0).expect("parsed");
+        let line = lyrics.lines.iter().find(|l| !l.instrumental).unwrap();
+        let marked: Vec<&[(usize, usize)]> = line.words.iter().map(|w| w.explicit.as_slice()).collect();
+        assert_eq!(marked, [&[][..], &[(0, 4)], &[(0, 6)], &[(0, 2)]]);
+        assert_eq!(line.explicit, [(3, 15)]);
+        assert_eq!(lyrics.explicit_times, [1.5]);
     }
 
     #[test]

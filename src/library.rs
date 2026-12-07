@@ -167,13 +167,59 @@ pub fn save(audio: Audio, song: &Song, cover: Option<Vec<u8>>, staging: &Path, d
     featfix::fix_file(&target).map_err(|e| format!("saved as {}, but Featfix failed: {e}", target.display()))
 }
 
+/// What `reveal` opens, as the footer names it.
+pub const FILE_MANAGER: &str = if cfg!(windows) { "Explorer" } else { "file manager" };
+
 /// Opens Explorer with the file selected.
+#[cfg(windows)]
 pub fn reveal(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
+
+/// Asks the file manager to select the file (FileManager1 over D-Bus, which Nautilus, Dolphin and Thunar
+/// answer), else opens its folder with xdg-open. Output is discarded so nothing lands on the TUI.
+#[cfg(not(windows))]
+pub fn reveal(path: &Path) {
+    use std::process::{Command, Stdio};
+    let quiet = |command: &mut Command| {
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    };
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let uri = file_uri(&path);
+        let mut show = Command::new("dbus-send");
+        show.args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{uri}"))
+        .arg("string:");
+        quiet(&mut show);
+        if show.status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let folder = path.parent().unwrap_or(&path);
+        let mut open = Command::new("xdg-open");
+        open.arg(folder);
+        quiet(&mut open);
+        let _ = open.spawn().and_then(|mut child| child.wait());
+    });
+}
+
+#[cfg(not(windows))]
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
     }
-    #[cfg(not(windows))]
-    let _ = path;
+    uri
 }

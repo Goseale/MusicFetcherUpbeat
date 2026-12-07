@@ -21,9 +21,18 @@ impl Config {
     }
 }
 
+/// A non-empty absolute path from an environment variable.
+pub fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// `%APPDATA%\MusicFetcherUpbeat` on Windows, `$XDG_CONFIG_HOME/MusicFetcherUpbeat` elsewhere.
 fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("MusicFetcherUpbeat")
+    #[cfg(windows)]
+    let base = env_dir("APPDATA");
+    #[cfg(not(windows))]
+    let base = env_dir("XDG_CONFIG_HOME").or_else(|| env_dir("HOME").map(|home| home.join(".config")));
+    base.unwrap_or_else(std::env::temp_dir).join("MusicFetcherUpbeat")
 }
 
 pub fn path() -> PathBuf {
@@ -58,7 +67,7 @@ pub fn save_skipped_update(version_code: u64) {
     let _ = fs::write(dir().join("skipped_update.txt"), version_code.to_string());
 }
 
-/// Reads `%APPDATA%\MusicFetcherUpbeat\config.ini` (`key = value` lines).
+/// Reads `config.ini` from the settings folder (`key = value` lines).
 /// Missing keys stay empty; the setup screen fills them in.
 pub fn load() -> Config {
     parse(&fs::read_to_string(path()).unwrap_or_default())
@@ -75,8 +84,8 @@ fn parse(text: &str) -> Config {
         let value = value.trim().trim_matches('"').to_string();
         match key.trim().to_ascii_lowercase().as_str() {
             "arl" => config.arl = value,
-            "library" => config.library = value.into(),
-            "downloads" if !value.is_empty() => config.downloads_override = Some(value.into()),
+            "library" => config.library = expand_home(&value),
+            "downloads" if !value.is_empty() => config.downloads_override = Some(expand_home(&value)),
             "download_on_enter" => {
                 config.download_on_enter = matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1")
             }
@@ -84,6 +93,15 @@ fn parse(text: &str) -> Config {
         }
     }
     config
+}
+
+/// `~/Music` means the home folder's Music on Linux, where shells taught people to type it.
+pub fn expand_home(value: &str) -> PathBuf {
+    #[cfg(not(windows))]
+    if let (Some(rest), Some(home)) = (value.strip_prefix("~/"), env_dir("HOME")) {
+        return home.join(rest);
+    }
+    PathBuf::from(value)
 }
 
 fn serialize(config: &Config) -> String {
@@ -102,7 +120,11 @@ pub fn save(config: &Config) -> Result<(), String> {
 
 /// A starting point for the library field on first run.
 pub fn suggested_library() -> Option<PathBuf> {
-    let music = Path::new(&std::env::var_os("USERPROFILE")?).join("Music");
+    #[cfg(windows)]
+    let home = env_dir("USERPROFILE")?;
+    #[cfg(not(windows))]
+    let home = env_dir("HOME")?;
+    let music = Path::new(&home).join("Music");
     music.is_dir().then_some(music)
 }
 

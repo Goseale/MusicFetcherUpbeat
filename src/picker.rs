@@ -1,4 +1,5 @@
-//! The native Windows folder picker (IFileOpenDialog with FOS_PICKFOLDERS).
+//! The native folder picker: IFileOpenDialog with FOS_PICKFOLDERS on Windows,
+//! zenity or kdialog on Linux.
 //! It blocks, so the app calls it from a worker thread.
 
 use std::path::{Path, PathBuf};
@@ -43,7 +44,27 @@ pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// zenity, else kdialog. Both need a graphical session; with neither, the
+/// library path is typed into the box instead.
 #[cfg(not(windows))]
-pub fn pick_folder(_start: Option<&Path>) -> Option<PathBuf> {
+pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    let start = start.filter(|p| p.is_dir()).map(|p| format!("{}/", p.display()));
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--file-selection", "--directory", "--title=Choose your music library"]);
+    if let Some(start) = &start {
+        zenity.arg(format!("--filename={start}"));
+    }
+    let mut kdialog = Command::new("kdialog");
+    kdialog.args(["--title", "Choose your music library", "--getexistingdirectory"]).arg(start.as_deref().unwrap_or("."));
+    for mut command in [zenity, kdialog] {
+        let Ok(output) = command.stdin(Stdio::null()).stderr(Stdio::null()).output() else { continue };
+        if !output.status.success() {
+            return None;
+        }
+        let path = String::from_utf8(output.stdout).ok()?;
+        let path = PathBuf::from(path.trim_end_matches(['\n', '\r']));
+        return path.is_dir().then_some(path);
+    }
     None
 }

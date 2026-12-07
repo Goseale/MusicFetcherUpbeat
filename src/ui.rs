@@ -9,6 +9,7 @@ use crate::app::{
     App, FfmpegState, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState,
 };
 use crate::ffmpeg::{self, Source};
+use crate::library;
 use crate::lyrics::Lyrics;
 use crate::update;
 
@@ -53,7 +54,11 @@ fn draw_ffmpeg_prompt(frame: &mut Frame, app: &App) {
         Paragraph::new(vec![
             Line::from("Songs are decoded and converted with ffmpeg, and it was not found."),
             Line::from(Span::styled(
-                format!("Download a private copy (about 120 MB) to {}? No admin rights or PATH changes.", ffmpeg::private_path().display()),
+                if ffmpeg::CAN_INSTALL {
+                    format!("Download a private copy (about 120 MB) to {}? No admin rights or PATH changes.", ffmpeg::private_path().display())
+                } else {
+                    "Install it with your package manager (for example: sudo pacman -S ffmpeg), then restart.".to_string()
+                },
                 Style::new().fg(MUTED),
             )),
         ])
@@ -61,6 +66,10 @@ fn draw_ffmpeg_prompt(frame: &mut Frame, app: &App) {
         text,
     );
     let help_line = match &app.ffmpeg {
+        _ if !ffmpeg::CAN_INSTALL => {
+            frame.render_widget(button("OK", true), Rect { x: action.x + action.width.saturating_sub(8) / 2, width: 8.min(action.width), ..action });
+            Span::styled("Esc closes this", Style::new().fg(MUTED))
+        }
         FfmpegState::Installing { done, total } => {
             let ratio = total.filter(|t| *t > 0).map_or(0.0, |t| *done as f64 / t as f64);
             let label = format!("Downloading {}", progress_text(*done, *total));
@@ -246,12 +255,12 @@ fn save_line(state: &Save) -> Line<'static> {
         Save::Saved(path) => Line::from(vec![
             Span::styled("✓ Saved to ", Style::new().fg(CLEAN).bold()),
             Span::raw(path.display().to_string()),
-            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
+            Span::styled(format!("  (O: show in {})", library::FILE_MANAGER), Style::new().fg(MUTED)),
         ]),
         Save::Exists(path) => Line::from(vec![
             Span::styled("Already in your library: ", Style::new().fg(OWNED).bold()),
             Span::raw(path.display().to_string()),
-            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
+            Span::styled(format!("  (O: show in {})", library::FILE_MANAGER), Style::new().fg(MUTED)),
         ]),
         Save::Failed(e) => Line::from(Span::styled(format!("✗ Download failed: {e}"), Style::new().fg(DIRTY))),
     }
@@ -525,6 +534,7 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         FfmpegState::Checking => Span::styled("checking…", Style::new().fg(MUTED)),
         FfmpegState::Found(Source::Private) => Span::styled("✓ installed by this app", Style::new().fg(CLEAN)),
         FfmpegState::Found(Source::System) => Span::styled("✓ found on this PC", Style::new().fg(CLEAN)),
+        FfmpegState::Missing if !ffmpeg::CAN_INSTALL => Span::styled("✗ missing · install it with your package manager", Style::new().fg(DIRTY)),
         FfmpegState::Missing => Span::styled("✗ missing · Enter to download (about 120 MB)", Style::new().fg(DIRTY)),
         FfmpegState::Installing { done, total } => {
             Span::styled(format!("downloading {}", progress_text(*done, *total)), Style::new().fg(ACCENT))
@@ -653,13 +663,13 @@ fn draw_player(frame: &mut Frame, app: &App) {
         (None, Some(path)) => Line::from(vec![
             Span::styled("In your library: ", Style::new().fg(OWNED).bold()),
             Span::raw(path.display().to_string()),
-            Span::styled("  (O: show in Explorer)", Style::new().fg(MUTED)),
+            Span::styled(format!("  (O: show in {})", library::FILE_MANAGER), Style::new().fg(MUTED)),
         ]),
         (None, None) => Line::raw(""),
     };
     frame.render_widget(Paragraph::new(vec![Line::from(first), second]).alignment(Alignment::Center), status);
 
-    let save_key = if app.song_path().is_some() { "O show in Explorer" } else { "D download" };
+    let save_key = if app.song_path().is_some() { format!("O show in {}", library::FILE_MANAGER) } else { "D download".into() };
     frame.render_widget(
         Paragraph::new(Span::styled(
             format!("Space play/pause  ·  {save_key}  ·  ↑↓ volume  ·  ←→ seek 5s  ·  Esc back to search"),

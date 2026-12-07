@@ -304,7 +304,7 @@ impl App {
             return;
         }
         let arl: String = setup.arl.chars().filter(|c| !c.is_whitespace()).collect();
-        let library = PathBuf::from(setup.library.trim());
+        let library = crate::config::expand_home(setup.library.trim());
         if arl.is_empty() {
             setup.message = Some("Paste your Deezer ARL first.".into());
             setup.focus = Some(Field::Arl);
@@ -330,7 +330,7 @@ impl App {
     fn on_arl_checked(&mut self, client: Client, account: Account) {
         let config = Config {
             arl: self.setup.arl.clone(),
-            library: PathBuf::from(self.setup.library.trim()),
+            library: crate::config::expand_home(self.setup.library.trim()),
             downloads_override: self.config.downloads_override.clone(),
             download_on_enter: self.setup.download_on_enter,
         };
@@ -362,7 +362,7 @@ impl App {
         }
         self.setup.focus = Some(Field::Library);
         self.setup.picking = true;
-        let start = PathBuf::from(self.setup.library.trim());
+        let start = crate::config::expand_home(self.setup.library.trim());
         let tx = self.tx.clone();
         thread::spawn(move || {
             let _ = tx.send(Event::FolderPicked(picker::pick_folder(Some(&start))));
@@ -513,6 +513,7 @@ impl App {
     fn on_ffmpeg_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('n' | 'N') => self.ffmpeg_prompt = false,
+            KeyCode::Enter if !ffmpeg::CAN_INSTALL => self.ffmpeg_prompt = false,
             KeyCode::Enter | KeyCode::Char('i' | 'I') => self.install_ffmpeg(),
             _ => {}
         }

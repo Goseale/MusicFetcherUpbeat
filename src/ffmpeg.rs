@@ -23,13 +23,21 @@ pub enum Source {
     System,
 }
 
+/// Whether this build can download its own ffmpeg. On Linux the package
+/// manager's ffmpeg is used instead.
+pub const CAN_INSTALL: bool = cfg!(windows);
+
 fn dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("MusicFetcherUpbeat")
+    #[cfg(windows)]
+    let base = crate::config::env_dir("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let base = crate::config::env_dir("XDG_DATA_HOME")
+        .or_else(|| crate::config::env_dir("HOME").map(|home| home.join(".local").join("share")));
+    base.unwrap_or_else(std::env::temp_dir).join("MusicFetcherUpbeat")
 }
 
 pub fn private_path() -> PathBuf {
-    dir().join("ffmpeg.exe")
+    dir().join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })
 }
 
 /// The program every ffmpeg call runs: the private copy when there is one.
@@ -41,7 +49,11 @@ pub fn program() -> OsString {
 /// Error text for a failed ffmpeg start; a missing program points to F2.
 pub fn start_error(error: io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
-        "ffmpeg is not installed. Press F2 in search to install it.".into()
+        if CAN_INSTALL {
+            "ffmpeg is not installed. Press F2 in search to install it.".into()
+        } else {
+            "ffmpeg is not installed. Install it with your package manager.".into()
+        }
     } else {
         format!("cannot run ffmpeg ({error})")
     }
@@ -80,6 +92,10 @@ fn describe(error: ureq::Error) -> String {
 /// SHA-256, extracts only `ffmpeg.exe` with Windows' own tar and moves it into
 /// place once it runs.
 pub fn install(progress: impl Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+    if !CAN_INSTALL {
+        let _ = progress;
+        return Err("install ffmpeg with your package manager, then restart".into());
+    }
     let partial = dir().join("ffmpeg-partial");
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial).map_err(|e| format!("cannot create {} ({e})", partial.display()))?;

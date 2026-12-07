@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 const LINK: &str = "https://updates.goseale.xyz/musicfetcher-upbeat-23c9ttaeg2v4pj";
 const PROJECT: &str = "musicfetcher-upbeat";
 const CHANNEL: &str = "stable";
-const PLATFORM: &str = "windows-x64";
+const PLATFORM: &str = if cfg!(windows) { "windows-x64" } else { "linux-x64" };
 /// GosealeUpdater manifest signing keys (kid, raw Ed25519 public key in Base64).
 const KEYS: [(&str, &str); 1] = [("gu-2026-11", "psqnITg8++CQAywAVOgmXIvuOdZ3fExSw2d2EqxWgws=")];
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
@@ -101,7 +101,7 @@ pub fn check() -> Result<Option<Update>, String> {
         .artifacts
         .into_iter()
         .find(|a| a.platform == PLATFORM)
-        .ok_or_else(|| "the update has no Windows build".to_string())?;
+        .ok_or_else(|| format!("the update has no {PLATFORM} build"))?;
     let hex = artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let prefix = format!("{LINK}/a/{}/", artifact.sha256);
     if !hex || artifact.size == 0 || artifact.size > MAX_SIZE || !artifact.url.starts_with(&prefix) {
@@ -168,7 +168,7 @@ pub fn cleanup() {
 }
 
 /// Downloads and verifies the update, then swaps it in for the running exe
-/// (Windows lets a running exe be renamed, not deleted). Returns the exe path.
+/// (Windows lets a running exe be renamed, not deleted; Linux allows both). Returns the exe path.
 pub fn install(update: &Update, progress: impl Fn(u64, u64)) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program's file ({e})"))?;
     let staged = sibling(&exe, ".new");
@@ -203,6 +203,11 @@ fn download(update: &Update, to: &Path, progress: impl Fn(u64, u64)) -> Result<(
         progress(done, update.size);
     }
     file.sync_all().map_err(|e| format!("cannot write the update ({e})"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o755)).map_err(|e| format!("cannot write the update ({e})"))?;
+    }
     let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if done != update.size || hash != update.sha256 {
         return Err("the downloaded update is corrupt".into());

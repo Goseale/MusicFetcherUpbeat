@@ -143,6 +143,19 @@ pub struct NowPlaying {
     pub local: Option<PathBuf>,
 }
 
+impl NowPlaying {
+    /// The lyrics have swears but Deezer does not flag the song. Its edited
+    /// versions are left out, since their swears are muted.
+    pub fn unflagged_swears(&self) -> bool {
+        !self.song.explicit && !self.song.edited && matches!(&self.lyrics, LyricsState::Found(l) if !l.explicit_times.is_empty())
+    }
+
+    /// Whether swears are coloured in the lyrics and marked on the timeline.
+    pub fn marks_swears(&self) -> bool {
+        self.song.explicit || self.unflagged_swears()
+    }
+}
+
 pub enum Event {
     Searched { serial: u64, result: Result<Vec<Song>, String> },
     Indexed(Index),
@@ -822,6 +835,7 @@ impl App {
     fn download(&mut self) {
         let Some(now) = &self.now else { return };
         let song = now.song.clone();
+        let swears = song.explicit || now.unflagged_swears();
         if let Some(path) = self.in_library(&song) {
             library::reveal(&path);
             return;
@@ -830,7 +844,7 @@ impl App {
         if current.as_ref().is_some_and(Save::busy) {
             return;
         }
-        if song.explicit && !matches!(current, Some(Save::ConfirmExplicit)) {
+        if swears && !matches!(current, Some(Save::ConfirmExplicit)) {
             self.saves.insert(song.id.clone(), (song.title.clone(), Save::ConfirmExplicit));
             return;
         }

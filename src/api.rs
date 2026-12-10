@@ -27,6 +27,8 @@ pub struct Song {
     pub title: String,
     pub artists: Vec<String>,
     pub explicit: bool,
+    /// Deezer's edited (clean) version of an explicit song: swears are muted.
+    pub edited: bool,
     pub isrc: Option<String>,
     pub album: Option<String>,
     pub date: Option<String>,
@@ -135,6 +137,7 @@ fn parse_search(body: &Value) -> Vec<Song> {
                 title,
                 artists: vec![artist],
                 explicit,
+                edited: item["explicit_content_lyrics"].as_u64() == Some(3),
                 isrc: text(&item["isrc"]),
                 duration: seconds(&item["duration"]),
                 ..Song::default()
@@ -434,12 +437,13 @@ mod tests {
         let body = json!({ "data": [
             { "id": 916424, "title": "Without Me", "duration": 290, "isrc": "USIR10211038", "explicit_lyrics": true, "artist": { "name": "Eminem" } },
             { "id": 1, "title": "without me", "duration": 291, "explicit_lyrics": true, "artist": { "name": "EMINEM" } },
-            { "id": 2, "title": "Without Me", "duration": 0, "explicit_lyrics": false, "artist": { "name": "Eminem" } },
+            { "id": 2, "title": "Without Me", "duration": 0, "explicit_lyrics": false, "explicit_content_lyrics": 3, "artist": { "name": "Eminem" } },
         ]});
         let songs = parse_search(&body);
         assert_eq!(songs.len(), 2);
         assert_eq!((songs[0].id.as_str(), songs[0].duration, songs[0].isrc.as_deref()), ("916424", Some(290), Some("USIR10211038")));
         assert_eq!(songs[1].duration, None);
+        assert!(!songs[0].edited && songs[1].edited);
     }
 
     /// The key and ciphertext ends come from Python's `cryptography`

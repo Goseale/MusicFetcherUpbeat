@@ -243,11 +243,16 @@ fn clock(seconds: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn save_line(state: &Save) -> Line<'static> {
+/// `flagged`: Deezer marks the song explicit, rather than only its lyrics.
+fn save_line(state: &Save, flagged: bool) -> Line<'static> {
     match state {
-        Save::ConfirmExplicit => Line::from(vec![
+        Save::ConfirmExplicit if flagged => Line::from(vec![
             badge("EXPLICIT", DIRTY),
             Span::styled(" This is the dirty version. Press D again to download it anyway.", Style::new().fg(DIRTY).bold()),
+        ]),
+        Save::ConfirmExplicit => Line::from(vec![
+            badge("EXPLICIT LYRICS", SWEAR_AHEAD),
+            Span::styled(" The lyrics have swears. Press D again to download it anyway.", Style::new().fg(SWEAR_AHEAD).bold()),
         ]),
         Save::Checking => Line::from(Span::styled("Checking your library…", Style::new().fg(MUTED))),
         Save::Downloading { done, total } => Line::from(Span::styled(format!("Downloading {}", progress_text(*done, *total)), Style::new().fg(ACCENT))),
@@ -584,7 +589,11 @@ fn draw_player(frame: &mut Frame, app: &App) {
     .areas(frame.area());
 
     let (fixed_artist, fixed_title) = now.song.fixed();
-    let mut badges = vec![rating_badge(&now.song)];
+    let mut badges = if now.unflagged_swears() {
+        vec![badge("EXPLICIT LYRICS", SWEAR_AHEAD), Span::styled(" Deezer lists it as clean", Style::new().fg(MUTED))]
+    } else {
+        vec![rating_badge(&now.song)]
+    };
     if app.in_library(&now.song).is_some() {
         badges.push(Span::raw(" "));
         badges.push(badge("IN LIBRARY", OWNED));
@@ -623,7 +632,7 @@ fn draw_player(frame: &mut Frame, app: &App) {
     };
     let bar = progress.inner(ratatui::layout::Margin { horizontal: 2, vertical: 0 });
     let marks: Vec<usize> = match (&now.load, &now.lyrics) {
-        (Load::Ready { duration }, LyricsState::Found(lyrics)) if now.song.explicit && *duration > 0.0 => lyrics
+        (Load::Ready { duration }, LyricsState::Found(lyrics)) if now.marks_swears() && *duration > 0.0 => lyrics
             .explicit_times
             .iter()
             .map(|t| ((t - lyrics.offset()).max(0.0) / duration * bar.width as f64) as usize)
@@ -659,7 +668,7 @@ fn draw_player(frame: &mut Frame, app: &App) {
         first.push(Span::styled(format!("    lyrics: {kind} · {}", lyrics.source), Style::new().fg(FAINT)));
     }
     let second = match (app.save_state(&now.song.id), &now.local) {
-        (Some(save), _) => save_line(save),
+        (Some(save), _) => save_line(save, now.song.explicit),
         (None, Some(path)) => Line::from(vec![
             Span::styled("In your library: ", Style::new().fg(OWNED).bold()),
             Span::raw(path.display().to_string()),
@@ -695,7 +704,7 @@ fn draw_lyrics(frame: &mut Frame, app: &App, now: &NowPlaying, area: Rect) {
     let mut text: Vec<Line> = vec![Line::raw(""); half];
     let mut before = 0usize;
     for index in 0..lyrics.lines.len() {
-        let rendered = render_line(lyrics, index, current, time, now.song.explicit);
+        let rendered = render_line(lyrics, index, current, time, now.marks_swears());
         let height = rendered.width().div_ceil(width).max(1) + 1;
         if current.is_some_and(|c| index < c) {
             before += height;

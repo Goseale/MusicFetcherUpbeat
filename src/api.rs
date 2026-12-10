@@ -37,6 +37,8 @@ pub struct Song {
     pub cover_url: Option<String>,
     /// Length in seconds as Deezer lists it.
     pub duration: Option<u32>,
+    /// Deezer's popularity score from search.
+    pub rank: u64,
 }
 
 impl Song {
@@ -140,11 +142,90 @@ fn parse_search(body: &Value) -> Vec<Song> {
                 edited: item["explicit_content_lyrics"].as_u64() == Some(3),
                 isrc: text(&item["isrc"]),
                 duration: seconds(&item["duration"]),
+                rank: item["rank"].as_u64().unwrap_or(0),
                 ..Song::default()
             });
         }
     }
     songs
+}
+
+/// Version words that Deezer's search may not index (it often keeps them in
+/// `title_version`), so a query holding them can miss the very track it names.
+const VERSION_PHRASES: &[&str] = &["radio edit", "sped up", "slowed down", "extended mix", "clean version", "explicit version"];
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+fn contains_run(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Splits "joyride (Radio edit) - kesha" into the query without its version
+/// ("joyride - kesha") and the version words ([["radio", "edit"]]): bracketed
+/// text, plus the bare phrases in `VERSION_PHRASES`.
+fn split_versions(query: &str) -> (String, Vec<Vec<String>>) {
+    let mut base = String::new();
+    let mut versions = Vec::new();
+    let mut inner = String::new();
+    let mut depth = 0usize;
+    for c in query.chars() {
+        match c {
+            '(' | '[' => {
+                if depth == 0 {
+                    inner.clear();
+                    base.push(' ');
+                } else {
+                    inner.push(' ');
+                }
+                depth += 1;
+            }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    versions.push(words(&inner));
+                } else {
+                    inner.push(' ');
+                }
+            }
+            _ if depth > 0 => inner.push(c),
+            _ => base.push(c),
+        }
+    }
+    if depth > 0 {
+        versions.push(words(&inner));
+    }
+    let mut tokens: Vec<&str> = base.split_whitespace().collect();
+    for phrase in VERSION_PHRASES {
+        let phrase: Vec<String> = words(phrase);
+        let mut i = 0;
+        while i + phrase.len() <= tokens.len() {
+            let window: Vec<String> = tokens[i..i + phrase.len()].iter().map(|t| t.to_lowercase()).collect();
+            if window == phrase {
+                tokens.drain(i..i + phrase.len());
+                versions.push(phrase.clone());
+            } else {
+                i += 1;
+            }
+        }
+    }
+    versions.retain(|v| !v.is_empty());
+    (tokens.join(" "), versions)
+}
+
+/// Puts the songs that carry every version and every other query word (in
+/// title or artist) first, most popular first; the rest keep Deezer's order.
+fn rank_versions(songs: Vec<Song>, base: &str, versions: &[Vec<String>]) -> Vec<Song> {
+    let base = words(base);
+    let (mut hits, rest): (Vec<Song>, Vec<Song>) = songs.into_iter().partition(|song| {
+        let title = words(&song.title);
+        let named = words(&format!("{} {}", song.title, song.artist_line()));
+        versions.iter().all(|v| contains_run(&title, v)) && base.iter().all(|w| named.contains(w))
+    });
+    hits.sort_by_key(|song| std::cmp::Reverse(song.rank));
+    hits.extend(rest);
+    hits
 }
 
 fn gw_failed(error: &Value) -> bool {
@@ -179,8 +260,20 @@ impl Client {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Song>, String> {
-        let body = self.public("https://api.deezer.com/search", &[("q", query), ("limit", "25")])?;
-        Ok(parse_search(&body))
+        const SEARCH: &str = "https://api.deezer.com/search";
+        let mut body = self.public(SEARCH, &[("q", query), ("limit", "25")])?;
+        let (base, versions) = split_versions(query);
+        if versions.is_empty() || base.is_empty() {
+            return Ok(parse_search(&body));
+        }
+        if let Ok(wider) = self.public(SEARCH, &[("q", &base), ("limit", "25")]) {
+            let extra = wider.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+            match body.get_mut("data").and_then(Value::as_array_mut) {
+                Some(data) => data.extend(extra),
+                None => body = json!({ "data": extra }),
+            }
+        }
+        Ok(rank_versions(parse_search(&body), &base, &versions))
     }
 
     /// Adds what the search results leave out: the ISRC (used by the lyric
@@ -444,6 +537,25 @@ mod tests {
         assert_eq!((songs[0].id.as_str(), songs[0].duration, songs[0].isrc.as_deref()), ("916424", Some(290), Some("USIR10211038")));
         assert_eq!(songs[1].duration, None);
         assert!(!songs[0].edited && songs[1].edited);
+    }
+
+    #[test]
+    fn version_queries_find_the_unindexed_edit() {
+        let (base, versions) = split_versions("joyride (Radio edit) - kesha");
+        assert_eq!((base.as_str(), versions.clone()), ("joyride - kesha", vec![vec!["radio".to_string(), "edit".to_string()]]));
+        assert_eq!(split_versions("Joyride radio edit Kesha").0, "Joyride Kesha");
+        assert_eq!(split_versions("Without Me"), ("Without Me".to_string(), vec![]));
+        let body = json!({ "data": [
+            { "id": 1, "title": "Levels (Radio Edit)", "rank": 900000, "artist": { "name": "Avicii" } },
+            { "id": 2, "title": "JOYRIDE.", "rank": 541795, "artist": { "name": "Kesha" } },
+            { "id": 3, "title": "Joyride (Radio Edit)", "rank": 100000, "artist": { "name": "Ballroom Boxer" } },
+            { "id": 4, "title": "JOYRIDE. (Radio Edit)", "rank": 115103, "artist": { "name": "Kesha" } },
+        ]});
+        let order: Vec<String> = rank_versions(parse_search(&body), &base, &versions).into_iter().map(|s| s.id).collect();
+        assert_eq!(order, ["4", "1", "2", "3"]);
+        let (base, versions) = split_versions("JOYRIDE. (Radio Edit)");
+        let order: Vec<String> = rank_versions(parse_search(&body), &base, &versions).into_iter().map(|s| s.id).collect();
+        assert_eq!(order, ["4", "3", "1", "2"]);
     }
 
     /// The key and ciphertext ends come from Python's `cryptography`

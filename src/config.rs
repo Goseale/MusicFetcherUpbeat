@@ -9,6 +9,8 @@ pub struct Config {
     pub downloads_override: Option<PathBuf>,
     /// Enter in the results saves the song to the library before playing it.
     pub download_on_enter: bool,
+    /// The sound device's name; empty follows the system default.
+    pub output_device: String,
 }
 
 impl Config {
@@ -86,6 +88,7 @@ fn parse(text: &str) -> Config {
             "arl" => config.arl = value,
             "library" => config.library = expand_home(&value),
             "downloads" if !value.is_empty() => config.downloads_override = Some(expand_home(&value)),
+            "output_device" => config.output_device = value,
             "download_on_enter" => {
                 config.download_on_enter = matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1")
             }
@@ -110,6 +113,7 @@ fn serialize(config: &Config) -> String {
         text.push_str(&format!("downloads = {}\n", downloads.display()));
     }
     text.push_str(&format!("download_on_enter = {}\n", config.download_on_enter));
+    text.push_str(&format!("output_device = {}\n", config.output_device));
     text
 }
 
@@ -133,11 +137,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn download_on_enter_is_off_by_default_and_survives_a_save() {
+    fn download_on_enter_and_output_device_default_off_and_survive_a_save() {
         let old = parse("arl = abc\nlibrary = D:\\Music\n");
         assert!(!old.download_on_enter);
-        let read = parse(&serialize(&Config { download_on_enter: true, ..old }));
+        assert!(old.output_device.is_empty());
+        let device = "Headphones (Galaxy Buds2 Pro)".to_string();
+        let read = parse(&serialize(&Config { download_on_enter: true, output_device: device.clone(), ..old }));
         assert!(read.download_on_enter);
+        assert_eq!(read.output_device, device);
         assert_eq!((read.arl.as_str(), read.library), ("abc", PathBuf::from("D:\\Music")));
         assert!(parse("download_on_enter = On").download_on_enter);
     }

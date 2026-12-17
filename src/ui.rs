@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListSt
 
 use crate::api::Song;
 use crate::app::{
-    App, FfmpegState, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState,
+    App, DeviceMenu, FfmpegState, Field, Load, LyricsState, NowPlaying, RESULT_COUNT, Save, Screen, UPDATE_CHOICES, UpdateChoice, UpdatePrompt, UpdateState,
 };
 use crate::ffmpeg::{self, Source};
 use crate::library;
@@ -398,6 +398,7 @@ pub struct SetupLayout {
     pub library: Rect,
     pub library_hint: Rect,
     pub download_on_enter: Rect,
+    pub output: Rect,
     pub ffmpeg: Rect,
     pub save: Rect,
     pub cancel: Rect,
@@ -410,7 +411,7 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
     let [_, column, _] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
     let [_, panel, help, _] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(19), Constraint::Length(1), Constraint::Fill(1)])
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(20), Constraint::Length(1), Constraint::Fill(1)])
             .areas(column);
     let inner = panel.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
     let row = |offset: u16, height: u16| {
@@ -420,7 +421,7 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
     let arl = row(1, 3);
     let reveal_width = 10.min(arl.width);
     let reveal = Rect::new(arl.right().saturating_sub(reveal_width + 1), arl.y, reveal_width, arl.height.min(1));
-    let buttons = row(14, 1);
+    let buttons = row(15, 1);
     let [_, save, _, cancel, _] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(10),
@@ -437,11 +438,55 @@ pub fn setup_layout(area: Rect) -> SetupLayout {
         library: row(6, 3),
         library_hint: row(9, 1),
         download_on_enter: row(11, 1),
-        ffmpeg: row(12, 1),
+        output: row(12, 1),
+        ffmpeg: row(13, 1),
         save,
         cancel,
-        message: row(16, 1),
+        message: row(17, 1),
         help,
+    }
+}
+
+/// Where the output device list sits over the settings, shared by drawing and clicks.
+pub struct DeviceMenuLayout {
+    pub panel: Rect,
+    /// The index of the entry on the first row, when the list is longer than the screen.
+    pub first: usize,
+    /// One row per visible entry, from `first` on.
+    pub rows: Vec<Rect>,
+}
+
+pub fn device_menu_layout(area: Rect, count: usize, selected: usize) -> DeviceMenuLayout {
+    let width = area.width.saturating_sub(8).min(72);
+    let visible = (count as u16).min(area.height.saturating_sub(4)).max(1);
+    let [_, column, _] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(width), Constraint::Fill(1)]).areas(area);
+    let [_, panel, _] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(visible + 2), Constraint::Fill(1)]).areas(column);
+    let inner = panel.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+    let first = selected.saturating_sub(visible as usize - 1).min(count.saturating_sub(visible as usize));
+    let shown = count.saturating_sub(first).min(inner.height as usize);
+    let rows = (0..shown as u16).map(|i| Rect::new(inner.x, inner.y + i, inner.width, 1)).collect();
+    DeviceMenuLayout { panel, first, rows }
+}
+
+fn draw_device_menu(frame: &mut Frame, menu: &DeviceMenu) {
+    let layout = device_menu_layout(frame.area(), menu.entries.len(), menu.selected);
+    frame.render_widget(Clear, layout.panel);
+    frame.render_widget(panel("Output device · Enter choose · Esc cancel"), layout.panel);
+    for (offset, row) in layout.rows.iter().enumerate() {
+        let index = layout.first + offset;
+        let (name, connected) = &menu.entries[index];
+        let focused = index == menu.selected;
+        let marker = Span::styled(if focused { "› " } else { "  " }, Style::new().fg(ACCENT).bold());
+        let label = if name.is_empty() { "System default".to_string() } else { name.clone() };
+        let style = if focused { Style::new().fg(ACCENT).bold() } else { Style::new().fg(Color::White) };
+        let mut spans = vec![marker, Span::styled(fit(&label, row.width.saturating_sub(18) as usize), style)];
+        if !connected {
+            spans.push(Span::styled("  not connected", Style::new().fg(MUTED)));
+        }
+        let line = Paragraph::new(Line::from(spans));
+        frame.render_widget(if focused { line.style(Style::new().bg(SELECTED)) } else { line }, *row);
     }
 }
 
@@ -535,6 +580,24 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         ])),
         layout.download_on_enter,
     );
+    let device = if setup.output_device.is_empty() { "System default".to_string() } else { setup.output_device.clone() };
+    let device_note = match app.player.device() {
+        _ if setup.output_device != app.config.output_device => "  applies when you save".to_string(),
+        None => format!("  ✗ {}", app.player.error().unwrap_or("no audio device")),
+        Some(now) if setup.output_device.is_empty() => format!("  now {now}"),
+        Some(now) if now != setup.output_device => format!("  not available, playing on {now}"),
+        Some(_) => String::new(),
+    };
+    let note_color = if app.player.device().is_none() { DIRTY } else { MUTED };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            marker(Field::Output),
+            label(Field::Output, "Output device      "),
+            Span::styled(fit(&device, (layout.output.width as usize).saturating_sub(40).max(12)), Style::new().fg(Color::White)),
+            Span::styled(device_note, Style::new().fg(note_color)),
+        ])),
+        layout.output,
+    );
     let ffmpeg_status = match &app.ffmpeg {
         FfmpegState::Checking => Span::styled("checking…", Style::new().fg(MUTED)),
         FfmpegState::Found(Source::Private) => Span::styled("✓ installed by this app", Style::new().fg(CLEAN)),
@@ -575,6 +638,9 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         .alignment(Alignment::Center),
         layout.help,
     );
+    if let Some(menu) = &setup.device_menu {
+        draw_device_menu(frame, menu);
+    }
 }
 
 fn draw_player(frame: &mut Frame, app: &App) {
@@ -611,7 +677,7 @@ fn draw_player(frame: &mut Frame, app: &App) {
 
     draw_lyrics(frame, app, now, body);
 
-    let position = app.player.as_ref().map_or(0.0, |p| p.position());
+    let position = app.player.position();
     let (ratio, label) = match &now.load {
         Load::Saving => match app.save_state(&now.song.id) {
             Some(Save::Downloading { done, total }) => (
@@ -642,15 +708,18 @@ fn draw_player(frame: &mut Frame, app: &App) {
     };
     frame.render_widget(Paragraph::new(marked_progress_bar(bar.width, ratio, &label, &marks)), bar);
 
-    let state = match (&now.load, &app.player) {
-        (Load::Failed(e), _) => Span::styled(format!("✗ {e}"), Style::new().fg(DIRTY)),
-        (_, None) => Span::styled(format!("✗ {}", app.audio_error.as_deref().unwrap_or("no audio")), Style::new().fg(DIRTY)),
-        (Load::Ready { .. }, Some(p)) if p.finished() => Span::styled("■ Finished", Style::new().fg(MUTED)),
-        (Load::Ready { .. }, Some(p)) if p.is_playing() => Span::styled("▶ Playing", Style::new().fg(ACCENT).bold()),
-        (Load::Ready { .. }, Some(_)) => Span::styled("▌▌ Paused", Style::new().fg(Color::Yellow).bold()),
+    let player = &app.player;
+    let state = match &now.load {
+        Load::Failed(e) => Span::styled(format!("✗ {e}"), Style::new().fg(DIRTY)),
+        _ if player.device().is_none() => {
+            Span::styled(format!("✗ {} · retrying", player.error().unwrap_or("no audio device")), Style::new().fg(DIRTY))
+        }
+        Load::Ready { .. } if player.finished() => Span::styled("■ Finished", Style::new().fg(MUTED)),
+        Load::Ready { .. } if player.is_playing() => Span::styled("▶ Playing", Style::new().fg(ACCENT).bold()),
+        Load::Ready { .. } => Span::styled("▌▌ Paused", Style::new().fg(Color::Yellow).bold()),
         _ => Span::styled("… Loading", Style::new().fg(MUTED)),
     };
-    let volume = app.player.as_ref().map_or(0.0, |p| p.volume());
+    let volume = player.volume();
     let filled = (volume * 10.0).round() as usize;
     let mut first = vec![
         state,
@@ -669,6 +738,7 @@ fn draw_player(frame: &mut Frame, app: &App) {
     }
     let second = match (app.save_state(&now.song.id), &now.local) {
         (Some(save), _) => save_line(save, now.song.explicit),
+        (None, _) if app.info.is_some() => Line::from(Span::styled(app.info.clone().unwrap_or_default(), Style::new().fg(CLEAN))),
         (None, Some(path)) => Line::from(vec![
             Span::styled("In your library: ", Style::new().fg(OWNED).bold()),
             Span::raw(path.display().to_string()),
@@ -696,7 +766,7 @@ fn draw_lyrics(frame: &mut Frame, app: &App, now: &NowPlaying, area: Rect) {
         LyricsState::Loading => return centered_note(frame, area, "Looking for lyrics…"),
         LyricsState::Missing => return centered_note(frame, area, "No synced lyrics found for this song."),
     };
-    let time = app.player.as_ref().map_or(0.0, |p| p.position()) + lyrics.offset();
+    let time = app.player.position() + lyrics.offset();
     let current = lyrics.current(time);
     let width = area.width.max(1) as usize;
     let half = (area.height / 2) as usize;

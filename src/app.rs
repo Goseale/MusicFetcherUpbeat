@@ -34,18 +34,30 @@ pub enum Field {
     Arl,
     Library,
     DownloadOnEnter,
+    Output,
     Ffmpeg,
     Save,
     Cancel,
 }
 
-const FIELDS: [Field; 6] = [Field::Arl, Field::Library, Field::DownloadOnEnter, Field::Ffmpeg, Field::Save, Field::Cancel];
+const FIELDS: [Field; 7] =
+    [Field::Arl, Field::Library, Field::DownloadOnEnter, Field::Output, Field::Ffmpeg, Field::Save, Field::Cancel];
+
+/// The list the output device is picked from: "System default" first (an empty
+/// name), then the devices plugged in, then the saved one if it is not.
+pub struct DeviceMenu {
+    pub entries: Vec<(String, bool)>,
+    pub selected: usize,
+}
 
 #[derive(Default)]
 pub struct Setup {
     pub arl: String,
     pub library: String,
     pub download_on_enter: bool,
+    /// The chosen sound device; empty follows the system default.
+    pub output_device: String,
+    pub device_menu: Option<DeviceMenu>,
     pub focus: Option<Field>,
     pub reveal: bool,
     pub checking: bool,
@@ -181,8 +193,7 @@ pub enum Event {
 pub struct App {
     pub config: Config,
     client: Arc<Client>,
-    pub player: Option<Player>,
-    pub audio_error: Option<String>,
+    pub player: Player,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     pub screen: Screen,
@@ -212,16 +223,16 @@ pub struct App {
     pub update: Option<UpdatePrompt>,
     /// Set once an update is installed; `main` starts this exe after quitting.
     pub relaunch: Option<PathBuf>,
+    /// Set when something may have written over the screen (Linux audio libraries
+    /// print while devices are listed); `main` then repaints everything.
+    pub repaint: bool,
     pub quit: bool,
 }
 
 impl App {
     pub fn new(config: Config) -> Self {
         let (tx, rx) = channel();
-        let (player, audio_error) = match Player::new(crate::config::load_volume()) {
-            Ok(player) => (Some(player), None),
-            Err(e) => (None, Some(e)),
-        };
+        let player = Player::new(crate::config::load_volume(), &config.output_device);
         let complete = config.complete();
         if complete {
             let _ = fs::remove_dir_all(config.library.join(library::STAGING_DIR));
@@ -230,7 +241,6 @@ impl App {
             client: Arc::new(Client::new(&config.arl)),
             config,
             player,
-            audio_error,
             tx,
             rx,
             screen: Screen::Search,
@@ -255,6 +265,7 @@ impl App {
             ffmpeg_prompt: false,
             update: None,
             relaunch: None,
+            repaint: !cfg!(windows),
             quit: false,
         };
         update::cleanup();
@@ -295,6 +306,7 @@ impl App {
             arl: self.config.arl.clone(),
             library: library.display().to_string(),
             download_on_enter: self.config.download_on_enter,
+            output_device: self.config.output_device.clone(),
             message,
             serial: self.setup.serial + 1,
             ..Setup::default()
@@ -346,6 +358,7 @@ impl App {
             library: crate::config::expand_home(self.setup.library.trim()),
             downloads_override: self.config.downloads_override.clone(),
             download_on_enter: self.setup.download_on_enter,
+            output_device: self.setup.output_device.clone(),
         };
         if let Err(e) = crate::config::save(&config) {
             self.setup.message = Some(e);
@@ -356,6 +369,7 @@ impl App {
         if moved && !self.saves.values().any(|(_, s)| s.busy()) {
             let _ = fs::remove_dir_all(self.staging());
         }
+        let device_changed = config.output_device != self.config.output_device;
         self.client = Arc::new(client);
         self.config = config;
         if moved || first {
@@ -364,7 +378,12 @@ impl App {
         self.index = None;
         self.rescan();
         let quality = if account.high_quality { "Songs save at 320 kbps." } else { "Free account: songs save at 128 kbps." };
-        self.show_info(format!("Signed in to Deezer as {}. {quality}", account.name));
+        let mut info = format!("Signed in to Deezer as {}. {quality}", account.name);
+        if device_changed {
+            info = format!("{info} {}", self.player.set_device(&self.config.output_device));
+            self.repaint = !cfg!(windows);
+        }
+        self.show_info(info);
         self.notice = None;
         self.screen = Screen::Search;
     }
@@ -382,7 +401,48 @@ impl App {
         });
     }
 
+    fn open_device_menu(&mut self) {
+        let chosen = self.setup.output_device.clone();
+        let mut entries: Vec<(String, bool)> =
+            std::iter::once((String::new(), true)).chain(crate::output::devices().into_iter().map(|d| (d, true))).collect();
+        if !chosen.is_empty() && !entries.iter().any(|(name, _)| *name == chosen) {
+            entries.push((chosen.clone(), false));
+        }
+        let selected = entries.iter().position(|(name, _)| *name == chosen).unwrap_or(0);
+        self.setup.focus = Some(Field::Output);
+        self.setup.device_menu = Some(DeviceMenu { entries, selected });
+        self.repaint = !cfg!(windows);
+    }
+
+    fn pick_device(&mut self, index: usize) {
+        if let Some(menu) = self.setup.device_menu.take() {
+            if let Some((name, _)) = menu.entries.into_iter().nth(index) {
+                self.setup.output_device = name;
+            }
+        }
+    }
+
+    fn on_device_menu_key(&mut self, key: KeyEvent) {
+        let Some(menu) = &mut self.setup.device_menu else { return };
+        let last = menu.entries.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => self.setup.device_menu = None,
+            KeyCode::Up | KeyCode::BackTab => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => menu.selected = (menu.selected + 1).min(last),
+            KeyCode::Home => menu.selected = 0,
+            KeyCode::End => menu.selected = last,
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let index = menu.selected;
+                self.pick_device(index);
+            }
+            _ => {}
+        }
+    }
+
     fn on_setup_key(&mut self, key: KeyEvent) {
+        if self.setup.device_menu.is_some() {
+            return self.on_device_menu_key(key);
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.close_setup(),
@@ -399,6 +459,7 @@ impl App {
                 Field::Arl => self.setup.focus = Some(Field::Library),
                 Field::Library => self.pick_library(),
                 Field::DownloadOnEnter => self.setup.download_on_enter = !self.setup.download_on_enter,
+                Field::Output => self.open_device_menu(),
                 Field::Ffmpeg => self.install_ffmpeg(),
                 Field::Save => self.save_setup(),
                 Field::Cancel => self.close_setup(),
@@ -445,6 +506,14 @@ impl App {
         }
         let layout = ui::setup_layout(area);
         let at = Position::new(column, row);
+        if let Some(menu) = &self.setup.device_menu {
+            let menu = ui::device_menu_layout(area, menu.entries.len(), menu.selected);
+            match menu.rows.iter().position(|r| r.contains(at)) {
+                Some(offset) => self.pick_device(menu.first + offset),
+                None => self.setup.device_menu = None,
+            }
+            return;
+        }
         if layout.reveal.contains(at) {
             self.setup.reveal = !self.setup.reveal;
             self.setup.focus = Some(Field::Arl);
@@ -455,6 +524,8 @@ impl App {
         } else if layout.download_on_enter.contains(at) {
             self.setup.focus = Some(Field::DownloadOnEnter);
             self.setup.download_on_enter = !self.setup.download_on_enter;
+        } else if layout.output.contains(at) {
+            self.open_device_menu();
         } else if layout.ffmpeg.contains(at) {
             self.setup.focus = Some(Field::Ffmpeg);
             self.install_ffmpeg();
@@ -479,9 +550,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(player) = &mut self.player {
-            player.stop();
-        }
+        self.player.stop();
         if !self.saves.values().any(|(_, s)| s.busy()) {
             let _ = fs::remove_dir_all(self.staging());
         }
@@ -535,6 +604,10 @@ impl App {
     pub fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             self.on_event(event);
+        }
+        if let Some(message) = self.player.tick() {
+            self.show_info(message);
+            self.repaint = !cfg!(windows);
         }
         self.expire_notices();
     }
@@ -696,11 +769,7 @@ impl App {
         if let Some(listed) = self.results.iter_mut().find(|s| s.id == now.song.id) {
             listed.duration = Some(duration.round() as u32);
         }
-        if let Some(player) = &mut self.player {
-            if let Err(e) = player.load(&pcm) {
-                now.load = Load::Failed(e);
-            }
-        }
+        self.player.load(&pcm);
         let song = now.song.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -822,9 +891,7 @@ impl App {
     }
 
     fn close_player(&mut self) {
-        if let Some(player) = &mut self.player {
-            player.stop();
-        }
+        self.player.stop();
         self.session += 1;
         self.live_session.store(self.session, Ordering::Relaxed);
         self.now = None;
@@ -999,11 +1066,7 @@ impl App {
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'Q') | KeyCode::Backspace => self.close_player(),
-            KeyCode::Char(' ') | KeyCode::Char('p' | 'P') => {
-                if let Some(player) = &mut self.player {
-                    player.toggle();
-                }
-            }
+            KeyCode::Char(' ') | KeyCode::Char('p' | 'P') => self.player.toggle(),
             KeyCode::Char('d' | 'D') => self.download(),
             KeyCode::Char('o' | 'O') => {
                 if let Some(path) = self.song_path() {
@@ -1019,16 +1082,12 @@ impl App {
     }
 
     fn volume(&mut self, delta: f32) {
-        if let Some(player) = &mut self.player {
-            player.change_volume(delta);
-            config::save_volume(player.volume());
-        }
+        self.player.change_volume(delta);
+        config::save_volume(self.player.volume());
     }
 
     fn seek(&mut self, delta: f64) {
-        if let Some(player) = &mut self.player {
-            player.seek_by(delta);
-        }
+        self.player.seek_by(delta);
     }
 }
 

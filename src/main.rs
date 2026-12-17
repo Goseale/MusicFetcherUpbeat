@@ -5,6 +5,7 @@ mod config;
 mod ffmpeg;
 mod library;
 mod lyrics;
+mod output;
 mod picker;
 mod ui;
 mod update;
@@ -56,6 +57,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> io::Resul
             } else {
                 crossterm::execute!(io::stdout(), DisableMouseCapture)?;
             }
+        }
+        if std::mem::take(&mut app.repaint) {
+            terminal.clear()?;
         }
         terminal.draw(|frame| ui::draw(frame, app))?;
         // Handle everything already queued before drawing again, so a paste

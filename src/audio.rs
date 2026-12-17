@@ -1,14 +1,17 @@
 //! Decodes any format Deezer or the library provides through ffmpeg into interleaved
 //! f32 PCM and plays it with rodio. The playback cursor is a shared atomic,
-//! so position, seeking and replay never depend on rodio's queue state.
+//! so position, seeking, replay and a move to another sound device never depend
+//! on rodio's queue state.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{Sink, Source};
+
+use crate::output::{self, Output};
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
@@ -94,37 +97,157 @@ impl Source for PcmSource {
     }
 }
 
+/// How often the player looks at the sound devices: it retries a lost one, and on
+/// Windows moves to the device it should play on (the chosen one plugged back in,
+/// or a new system default).
+const CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Linux lists devices by probing every ALSA name, which is slow and prints to the
+/// terminal, so there the stream moves only when it fails.
+const FOLLOW_DEVICES: bool = cfg!(windows);
+
 pub struct Player {
-    _stream: OutputStream,
-    handle: OutputStreamHandle,
+    output: Option<Output>,
     sink: Option<Sink>,
     samples: Option<Arc<Vec<f32>>>,
     cursor: Arc<AtomicUsize>,
+    paused: bool,
     volume: f32,
+    /// The chosen device's name; empty follows the system default.
+    wanted: String,
+    /// Why there is no output, while there is none.
+    error: Option<String>,
+    /// A device the stream should be on but that failed to open, so it is not retried every check.
+    refused: Option<String>,
+    checked: Instant,
 }
 
 impl Player {
-    pub fn new(volume: f32) -> Result<Self, String> {
-        let (stream, handle) = OutputStream::try_default().map_err(|e| format!("no audio output ({e})"))?;
-        Ok(Self { _stream: stream, handle, sink: None, samples: None, cursor: Arc::default(), volume: volume.clamp(0.0, 1.0) })
+    pub fn new(volume: f32, wanted: &str) -> Self {
+        let mut player = Self {
+            output: None,
+            sink: None,
+            samples: None,
+            cursor: Arc::default(),
+            paused: false,
+            volume: volume.clamp(0.0, 1.0),
+            wanted: wanted.to_string(),
+            error: None,
+            refused: None,
+            checked: Instant::now(),
+        };
+        let _ = player.reopen();
+        player
     }
 
-    fn append(&self, sink: &Sink) {
-        if let Some(samples) = &self.samples {
+    fn wanted(&self) -> Option<&str> {
+        Some(self.wanted.as_str()).filter(|w| !w.is_empty())
+    }
+
+    /// Why nothing can be heard, while no device is open.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The device the sound goes to now.
+    pub fn device(&self) -> Option<&str> {
+        self.output.as_ref().map(Output::device)
+    }
+
+    /// Plays the current song through a fresh sink on the current output, from the
+    /// shared cursor, keeping pause and volume.
+    fn attach(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        let (Some(output), Some(samples)) = (&self.output, &self.samples) else { return };
+        let (sink, queue) = Sink::new_idle();
+        output.mixer().add(queue);
+        sink.set_volume(self.volume);
+        if self.cursor.load(Ordering::Relaxed) < samples.len() {
             sink.append(PcmSource { samples: samples.clone(), cursor: self.cursor.clone() });
+        }
+        if self.paused {
+            sink.pause();
+        } else {
+            sink.play();
+        }
+        self.sink = Some(sink);
+    }
+
+    /// Opens the stream again on the device it should play on and resumes the song there.
+    fn reopen(&mut self) -> Result<String, String> {
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        self.output = None;
+        let target = output::target(self.wanted());
+        match output::open(self.wanted()) {
+            Ok(out) => {
+                let device = out.device().to_string();
+                self.refused = target.filter(|t| *t != device);
+                self.output = Some(out);
+                self.error = None;
+                self.attach();
+                Ok(device)
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
-    pub fn load(&mut self, pcm: &Pcm) -> Result<(), String> {
+    /// Plays on `wanted` from now on (empty follows the system default). Returns what to tell the user.
+    pub fn set_device(&mut self, wanted: &str) -> String {
+        self.wanted = wanted.to_string();
+        self.refused = None;
+        self.checked = Instant::now();
+        match self.reopen() {
+            Ok(device) if self.wanted().is_some_and(|w| w != device) => format!("Cannot open {wanted}. Sound plays on {device}."),
+            Ok(device) => format!("Sound plays on {device}."),
+            Err(e) => format!("No audio output: {e}"),
+        }
+    }
+
+    /// Run every frame: notices a device that went away and reopens the stream.
+    /// Returns what to tell the user, if anything changed.
+    pub fn tick(&mut self) -> Option<String> {
+        if let Some(lost) = self.output.as_ref().filter(|o| o.failure().is_some()).map(|o| o.device().to_string()) {
+            self.refused = None;
+            self.checked = Instant::now();
+            return Some(match self.reopen() {
+                Ok(device) => format!("Lost {lost}. Sound plays on {device}."),
+                Err(_) => format!("Lost {lost}. Waiting for an audio device…"),
+            });
+        }
+        if self.checked.elapsed() < CHECK_EVERY {
+            return None;
+        }
+        self.checked = Instant::now();
+        let Some(current) = self.device().map(str::to_string) else {
+            return self.reopen().ok().map(|device| format!("Sound is back on {device}."));
+        };
+        if !FOLLOW_DEVICES {
+            return None;
+        }
+        let target = output::target(self.wanted())?;
+        if target == current || self.refused.as_deref() == Some(target.as_str()) {
+            return None;
+        }
+        match self.reopen() {
+            Ok(device) if device == current => None,
+            Ok(device) => Some(format!("Sound moved to {device}.")),
+            Err(_) => Some(format!("Lost {current}. Waiting for an audio device…")),
+        }
+    }
+
+    pub fn load(&mut self, pcm: &Pcm) {
         self.stop();
-        let sink = Sink::try_new(&self.handle).map_err(|e| format!("cannot open audio ({e})"))?;
-        sink.set_volume(self.volume);
         self.samples = Some(pcm.samples.clone());
         self.cursor = Arc::default();
-        self.append(&sink);
-        sink.play();
-        self.sink = Some(sink);
-        Ok(())
+        self.paused = false;
+        self.attach();
     }
 
     pub fn stop(&mut self) {
@@ -135,23 +258,26 @@ impl Player {
     }
 
     pub fn finished(&self) -> bool {
-        self.sink.as_ref().is_some_and(Sink::empty)
+        self.samples.as_ref().is_some_and(|s| self.cursor.load(Ordering::Relaxed) >= s.len())
     }
 
     pub fn is_playing(&self) -> bool {
-        self.sink.as_ref().is_some_and(|s| !s.is_paused() && !s.empty())
+        self.sink.is_some() && !self.paused && !self.finished()
     }
 
     pub fn toggle(&mut self) {
-        let Some(sink) = &self.sink else { return };
-        if sink.empty() {
+        if self.samples.is_none() {
+            return;
+        }
+        if self.finished() {
             self.cursor.store(0, Ordering::Relaxed);
-            self.append(sink);
-            sink.play();
-        } else if sink.is_paused() {
-            sink.play();
-        } else {
-            sink.pause();
+            self.paused = false;
+            self.attach();
+            return;
+        }
+        self.paused = !self.paused;
+        if let Some(sink) = &self.sink {
+            if self.paused { sink.pause() } else { sink.play() }
         }
     }
 
@@ -162,17 +288,13 @@ impl Player {
     }
 
     pub fn seek_by(&mut self, delta: f64) {
-        let (Some(sink), Some(samples)) = (&self.sink, &self.samples) else { return };
+        let Some(samples) = &self.samples else { return };
         let duration = samples.len() as f64 / (RATE as f64 * CHANNELS as f64);
         let target = (self.position() + delta).clamp(0.0, (duration - 0.5).max(0.0));
         let frame = (target * RATE as f64) as usize;
         self.cursor.store(frame * CHANNELS as usize, Ordering::Relaxed);
-        if sink.empty() {
-            let paused = sink.is_paused();
-            self.append(sink);
-            if !paused {
-                sink.play();
-            }
+        if self.sink.as_ref().is_some_and(Sink::empty) {
+            self.attach();
         }
     }
 

@@ -57,15 +57,16 @@ impl Lyrics {
         if self.word_synced { WORD_SYNC_OFFSET } else { LINE_SYNC_OFFSET }
     }
 
-    /// Index of the line to highlight: the latest started line that is still
-    /// being sung, else the latest started line.
-    pub fn current(&self, time: f64) -> Option<usize> {
+    /// Indexes of the lines to highlight, in order: every started line that is
+    /// still being sung (background vocals can outlast the next line's start),
+    /// else the latest started line. Empty before the first line.
+    pub fn active(&self, time: f64) -> Vec<usize> {
         let started = self.lines.partition_point(|line| line.time <= time);
         if started == 0 {
-            return None;
+            return Vec::new();
         }
-        let latest = started - 1;
-        (0..=latest).rev().find(|&i| time < self.lines[i].end()).or(Some(latest))
+        let singing: Vec<usize> = (0..started).filter(|&i| time < self.lines[i].end()).collect();
+        if singing.is_empty() { vec![started - 1] } else { singing }
     }
 }
 
@@ -517,9 +518,23 @@ mod tests {
         let lyrics = Lyrics::new(lines, false, "test");
         assert_eq!(lyrics.lines.len(), 4);
         assert!(lyrics.lines[2].instrumental);
-        assert_eq!(lyrics.current(0.5), None);
-        assert_eq!(lyrics.current(4.0), Some(1));
-        assert_eq!(lyrics.current(11.0), Some(3));
+        assert!(lyrics.active(0.5).is_empty());
+        assert_eq!(lyrics.active(4.0), [1]);
+        assert_eq!(lyrics.active(11.0), [3]);
+    }
+
+    #[test]
+    fn background_vocals_keep_their_line_active_past_the_next_start() {
+        let ttml = r#"<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+<p begin="1:20.093" end="1:28.809"><span begin="1:20.093" end="1:24.107">People sing songs of good cheer</span> <span ttm:role="x-bg"><span begin="1:22.501" end="1:28.809">(People sing songs of good cheer)</span></span></p>
+<p begin="1:24.669" end="1:28.806"><span begin="1:24.669" end="1:28.806">Christmas time is here</span></p>
+</div></body></tt>"#;
+        let lyrics = parse_ttml(ttml, 172.0).expect("parsed");
+        let people = lyrics.lines.iter().position(|l| l.text.starts_with("People")).unwrap();
+        assert_eq!(lyrics.active(83.0), [people]);
+        assert_eq!(lyrics.active(86.0), [people, people + 1]);
+        assert_eq!(lyrics.active(88.807), [people]);
+        assert_eq!(lyrics.active(90.0), [people + 2], "outro gap");
     }
 
     #[test]

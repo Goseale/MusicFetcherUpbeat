@@ -767,22 +767,23 @@ fn draw_lyrics(frame: &mut Frame, app: &App, now: &NowPlaying, area: Rect) {
         LyricsState::Missing => return centered_note(frame, area, "No synced lyrics found for this song."),
     };
     let time = app.player.position() + lyrics.offset();
-    let current = lyrics.current(time);
+    let active = lyrics.active(time);
+    let anchor = active.first().copied();
     let width = area.width.max(1) as usize;
     let half = (area.height / 2) as usize;
 
     let mut text: Vec<Line> = vec![Line::raw(""); half];
     let mut before = 0usize;
     for index in 0..lyrics.lines.len() {
-        let rendered = render_line(lyrics, index, current, time, now.marks_swears());
+        let rendered = render_line(lyrics, index, &active, time, now.marks_swears());
         let height = rendered.width().div_ceil(width).max(1) + 1;
-        if current.is_some_and(|c| index < c) {
+        if anchor.is_some_and(|a| index < a) {
             before += height;
         }
         text.push(rendered);
         text.push(Line::raw(""));
     }
-    let scroll = if current.is_some() { before } else { half.saturating_sub(1) };
+    let scroll = if anchor.is_some() { before } else { half.saturating_sub(1) };
     frame.render_widget(
         Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         area,
@@ -813,12 +814,12 @@ fn push_marked(spans: &mut Vec<Span<'static>>, chars: &[char], offset: usize, ba
     }
 }
 
-fn render_line(lyrics: &Lyrics, index: usize, current: Option<usize>, time: f64, explicit: bool) -> Line<'static> {
+fn render_line(lyrics: &Lyrics, index: usize, active: &[usize], time: f64, explicit: bool) -> Line<'static> {
     let line = &lyrics.lines[index];
     let no_ranges: &[(usize, usize)] = &[];
     let line_ranges = if explicit { line.explicit.as_slice() } else { no_ranges };
-    let is_current = current == Some(index);
-    let past = current.is_some_and(|c| index < c);
+    let is_current = active.contains(&index);
+    let past = !is_current && line.time <= time;
     let dim = Style::new().fg(if past { FAINT } else { MUTED });
 
     if line.instrumental {
